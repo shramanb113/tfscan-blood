@@ -38,6 +38,20 @@ default, say) is not caught, so keep a full scan in CI. It downloads the Linux x
 checks its SHA-256. Elsewhere, set `TFSCAN_BIN` to your own build. To run only some checks, add
 `args: [--check, "CKV_AWS_24,CKV_AWS_3"]`.
 
+## Use it as a GitHub Action
+
+Linux x86_64 runners only:
+
+```yaml
+- uses: actions/checkout@v4
+- uses: shramanb113/tfscan-blood@9deb83c26e30353a4bc9bc3c0b56538675f4eef4
+  with:
+    directory: .        # optional
+    soft-fail: "false"  # "true" reports findings without failing the job
+```
+
+Each finding is marked as an error on its file. Add `checks: CKV_AWS_24,CKV_AWS_3` to run only some.
+
 ## What it does
 
 - 231 AWS checks using checkov's check IDs (checkov lists 456 AWS Terraform check IDs)
