@@ -1,2 +1,4 @@
 # GitHub does not know Blood yet. Keep the helper scripts from being listed as the project language.
 *.py linguist-detectable=false
+# Shell scripts must keep Unix line endings.
+*.sh text eol=lf

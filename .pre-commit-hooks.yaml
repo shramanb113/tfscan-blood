@@ -1,0 +1,6 @@
+- id: tfscan
+  name: tfscan (checkov-compatible AWS Terraform checks)
+  entry: hooks/tfscan-hook.sh
+  language: script
+  files: \.(tf|tf\.json)$
+  require_serial: true
