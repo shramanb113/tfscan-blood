@@ -3,6 +3,8 @@
 A checkov-compatible scanner for AWS Terraform, written in [Blood](https://github.com/anomalyco/blood).
 **About 50 times faster than checkov** on the same 231 checks ([how this was measured](#speed)).
 
+Blood is so new that GitHub can't highlight it yet, so the `.blood` files show up as plain text.
+
 https://github.com/user-attachments/assets/02cfb83b-8802-4eea-ac25-331e27c10589
 
 Try it on Linux x86_64 (glibc 2.34 or newer), no Blood install needed:
