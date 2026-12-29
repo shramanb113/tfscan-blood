@@ -1,6 +1,16 @@
 # tfscan
 
 A checkov-compatible scanner for AWS Terraform, written in [Blood](https://github.com/anomalyco/blood).
+**About 50 times faster than checkov** on the same 231 checks ([how this was measured](#speed)).
+
+https://github.com/user-attachments/assets/02cfb83b-8802-4eea-ac25-331e27c10589
+
+Try it on Linux x86_64 (glibc 2.34 or newer), no Blood install needed:
+
+```sh
+curl -L https://github.com/shramanb113/tfscan-blood/releases/download/v0.1.0/tfscan-linux-x86_64.tar.gz | tar -xz
+./tfscan-linux-x86_64/tfscan -d path/to/terraform
+```
 
 It is experimental. It covers part of checkov, so run it beside checkov, not instead of it.
 
