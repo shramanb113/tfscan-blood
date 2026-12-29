@@ -20,6 +20,24 @@ curl -L https://github.com/shramanb113/tfscan-blood/releases/download/v0.1.0/tfs
 
 It is experimental. It covers part of checkov, so run it beside checkov, not instead of it.
 
+## Use it as a pre-commit hook
+
+Add this to `.pre-commit-config.yaml`, then run `pre-commit install`:
+
+```yaml
+repos:
+  - repo: https://github.com/shramanb113/tfscan-blood
+    rev: 0b9508e262fdaba75b3181af8a7236727003168d
+    hooks:
+      - id: tfscan
+```
+
+It scans the whole repository, so local modules resolve, and blocks the commit only for findings in
+the `.tf` files you are committing. A change that makes an unchanged file fail (a new variable
+default, say) is not caught, so keep a full scan in CI. It downloads the Linux x86_64 release and
+checks its SHA-256. Elsewhere, set `TFSCAN_BIN` to your own build. To run only some checks, add
+`args: [--check, "CKV_AWS_24,CKV_AWS_3"]`.
+
 ## What it does
 
 - 231 AWS checks using checkov's check IDs (checkov lists 456 AWS Terraform check IDs)
