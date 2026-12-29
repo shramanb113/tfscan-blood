@@ -10,6 +10,19 @@ It is experimental. It covers part of checkov, so run it beside checkov, not ins
 - Local modules, `count`, `for_each`, `checkov:skip` comments and `.tf.json`
 - `--watch`: re-scans when a file changes and prints what is new or fixed
 
+## Speed
+
+Same 231 checks on 861 `.tf` files (five `terraform-aws-modules` repositories and `terragoat`),
+one tool at a time, WSL2 Ubuntu:
+
+| Tool | Time |
+|---|---|
+| tfscan (three runs) | 7.7 to 8.3 s |
+| checkov 3.4.20 (one run) | 428 s |
+
+About 50 times faster on this set. These files were used while developing the scanner, so the
+timing set is not the same as the set used for the match numbers below.
+
 ## Build and run
 
 Needs Blood 0.0.22 or a compatible toolchain.
