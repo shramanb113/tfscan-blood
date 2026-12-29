@@ -1,5 +1,7 @@
 # tfscan
 
+[![language: Blood](https://img.shields.io/badge/language-Blood-8B0000?style=for-the-badge)](https://github.com/anomalyco/blood)
+
 A checkov-compatible scanner for AWS Terraform, written in [Blood](https://github.com/anomalyco/blood).
 **About 50 times faster than checkov** on the same 231 checks ([how this was measured](#speed)).
 
