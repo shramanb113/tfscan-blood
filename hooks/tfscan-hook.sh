@@ -5,37 +5,18 @@
 # Set TFSCAN_BIN to use your own build instead of the released Linux binary.
 set -euo pipefail
 
-version=v0.1.0
-sha256=48cb2ff5de1a64009adba400cffa945674bdcd3c6a2e725503d300b6e316bde7
-url=https://github.com/shramanb113/tfscan-blood/releases/download/$version/tfscan-linux-x86_64.tar.gz
-
 checks=()
 while [ "${1:-}" = "--check" ]; do
     checks+=(--check "$2")
     shift 2
 done
 
-bin=${TFSCAN_BIN:-}
-if [ -z "$bin" ]; then
-    if [ "$(uname -s)-$(uname -m)" != "Linux-x86_64" ]; then
-        echo "tfscan: no released binary for $(uname -s) $(uname -m); set TFSCAN_BIN to your own build" >&2
-        exit 2
-    fi
-    cache=${XDG_CACHE_HOME:-$HOME/.cache}/tfscan/$version
-    bin=$cache/tfscan-linux-x86_64/tfscan
-    if [ ! -x "$bin" ]; then
-        mkdir -p "$cache"
-        tmp=$(mktemp -d "$cache/download.XXXXXX")
-        trap 'rm -rf "$tmp"' EXIT
-        curl -fsSL "$url" -o "$tmp/tfscan.tar.gz"
-        echo "$sha256  $tmp/tfscan.tar.gz" | sha256sum -c --quiet -
-        tar -xzf "$tmp/tfscan.tar.gz" -C "$cache"
-    fi
-fi
+. "$(dirname "${BASH_SOURCE[0]}")/fetch.sh"
+bin=$(tfscan_binary)
 
 out=$(mktemp)
 err=$(mktemp)
-trap 'rm -rf "$out" "$err" ${tmp:+"$tmp"}' EXIT
+trap 'rm -f "$out" "$err"' EXIT
 
 status=0
 "$bin" -d . ${checks[@]+"${checks[@]}"} >"$out" 2>"$err" || status=$?

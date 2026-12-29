@@ -1,0 +1,29 @@
+name: tfscan
+description: checkov-compatible AWS Terraform checks, written in Blood (Linux x86_64 runners)
+branding:
+  icon: shield
+  color: red
+inputs:
+  directory:
+    description: Folder to scan
+    default: "."
+  checks:
+    description: Comma-separated check IDs; empty runs all
+    default: ""
+  soft-fail:
+    description: Set to "true" to report findings without failing the job
+    default: "false"
+outputs:
+  findings:
+    description: Number of findings
+    value: ${{ steps.scan.outputs.findings }}
+runs:
+  using: composite
+  steps:
+    - id: scan
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/hooks/action.sh"
+      env:
+        INPUT_DIRECTORY: ${{ inputs.directory }}
+        INPUT_CHECKS: ${{ inputs.checks }}
+        INPUT_SOFT_FAIL: ${{ inputs.soft-fail }}

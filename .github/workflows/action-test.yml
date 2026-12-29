@@ -1,0 +1,19 @@
+name: action test
+on:
+  push:
+    paths: [action.yml, "hooks/**", "tests/fixture/**", .github/workflows/action-test.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - id: tfscan
+        uses: ./
+        with:
+          directory: tests/fixture
+          soft-fail: "true"
+      - name: The fixture has exactly one finding
+        run: test "${{ steps.tfscan.outputs.findings }}" = "1"
