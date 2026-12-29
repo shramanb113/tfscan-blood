@@ -1,0 +1,155 @@
+/// `tfscan`: a checkov-compatible Terraform scanner for a subset of the AWS checks.
+namespace tfscan
+
+pub struct Args {
+    pub dir: str,
+    pub checks: Vec<str>,
+    pub parse_only: bool,
+    pub list: bool,
+    pub watch: bool,
+}
+
+priv const USAGE: str = "usage: tfscan -d <dir> [--check ID,ID,...] [--parse-only | --watch]"
+
+priv fn parse_args() -> Option<Args> needs { std.sys.Env } {
+    let argv = std.os.args()
+    let out = Args { dir: "", checks: [], parse_only: false, list: false, watch: false }
+    if argv.len() == 1 && argv[0] == "--list" {
+        out.list = true
+        return .Some(out)
+    }
+    let i: u64 = 0
+    while i < argv.len() {
+        let word: str = argv[i].clone()
+        if (word == "-d" || word == "--directory") && i + 1 < argv.len() {
+            out.dir = argv[i + 1].clone()
+            i += 2
+        } else if word == "--check" && i + 1 < argv.len() {
+            for id in argv[i + 1].split(",") {
+                if !id.is_empty() { out.checks.push(id.clone()) }
+            }
+            i += 2
+        } else if word == "--parse-only" {
+            out.parse_only = true
+            i += 1
+        } else if word == "--watch" {
+            out.watch = true
+            i += 1
+        } else {
+            return .None
+        }
+    }
+    if out.dir.is_empty() || (out.watch && out.parse_only) { return .None }
+    .Some(out)
+}
+
+/// The outcome of one scan: sorted distinct result lines and the files that did not parse.
+priv struct Scan {
+    lines: Vec<str>,
+    failed: Vec<str>,
+}
+
+priv fn scan(dir: str, selected: Vec<str>) -> Scan needs { std.sys.Fs } fails { std.sys.IoError } {
+    let project = load(dir)?
+    let fns = hcl.std_functions()
+    let called = called_dirs(project)
+    let resources: Vec<Res> = []
+    let keys = project.dirs.keys_view()
+    for i in 0u64..keys.len() {
+        let sub: str = keys[i].clone()
+        if called.contains_str(sub) { continue }
+        let args: Map<str, TVal> = Map.new<str, TVal>()
+        let inherited: Vec<str> = []
+        let _ = instantiate(project, sub, "", args, 0, true, inherited, mut resources, fns)
+    }
+
+    json_resources(project, mut resources, fns)
+
+    let lines: Vec<str> = []
+    for res in resources {
+        for id in selected {
+            if res.skipped.contains(id) {
+                if applies(id, res) { lines.push("${id} SKIPPED ${res.file} ${res.address}") }
+                continue
+            }
+            let verdict = run_check(id, res)
+            match verdict {
+                .Skip => {},
+                .Pass => lines.push("${id} PASSED ${res.file} ${res.address}"),
+                .Fail => lines.push("${id} FAILED ${res.file} ${res.address}"),
+            }
+        }
+    }
+    lines.sort()
+    // checkov's report holds one record per distinct result, however many callers produced it.
+    let unique: Vec<str> = []
+    for line in lines {
+        if unique.len() == 0 || unique[unique.len() - 1] != line { unique.push(line.clone()) }
+    }
+    Scan { lines: unique, failed: project.failed.clone() }
+}
+
+priv fn emit(lines: Vec<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let text = std.bytes.Bytes.with_capacity(lines.len() * 96)
+    for line in lines {
+        text.push_str(line)
+        text.push_byte('\n')
+    }
+    std.sys.Stdio.write_out(text.view_of())?
+}
+
+/// Scan and print one line per result; returns the process exit code.
+priv fn run(a: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    if a.list {
+        let ids = std.text.join(check_ids(), "\n")
+        std.sys.Stdio.write_out(ids)?
+        return 0
+    }
+    if a.parse_only {
+        let project = load(a.dir)?
+        for failure in project.failed {
+            std.sys.Stdio.eprintln("tfscan: parse failed: ${failure}")
+        }
+        let summary = "parsed ${project.files.len()} failed ${project.failed.len()}\n"
+        std.sys.Stdio.write_out(summary)?
+        return 0
+    }
+    let selected: Vec<str> = if a.checks.len() > 0 { a.checks.clone() } else { check_ids() }
+    let known = check_ids()
+    for id in selected {
+        if !known.contains(id) {
+            std.sys.Stdio.eprintln("tfscan: check not implemented: ${id}")
+            return 2
+        }
+    }
+    if a.watch {
+        watch(a.dir, selected)?
+        return 0
+    }
+    let result = scan(a.dir, selected)?
+    for failure in result.failed {
+        std.sys.Stdio.eprintln("tfscan: parse failed: ${failure}")
+    }
+    emit(result.lines)?
+    for line in result.lines {
+        if line.contains(" FAILED ") { return 1 }
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let .Some(a) = parse_args() else {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        try {
+            run(a)?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("tfscan: ${path}: ${kind}")
+                2
+            },
+        }
+    }
+}

@@ -1,0 +1,58 @@
+# tfscan
+
+A checkov-compatible scanner for AWS Terraform, written in [Blood](https://github.com/anomalyco/blood).
+
+It is experimental. It covers part of checkov, so run it beside checkov, not instead of it.
+
+## What it does
+
+- 231 AWS checks using checkov's check IDs (checkov lists 456 AWS Terraform check IDs)
+- Local modules, `count`, `for_each`, `checkov:skip` comments and `.tf.json`
+- `--watch`: re-scans when a file changes and prints what is new or fixed
+
+## Build and run
+
+Needs Blood 0.0.22 or a compatible toolchain.
+
+```sh
+blood build --release -o tfscan
+./tfscan -d path/to/terraform
+./tfscan -d path/to/terraform --watch
+./tfscan --list
+```
+
+Exit code: `0` all passed, `1` findings, `2` error.
+
+## How close is it to checkov?
+
+Compared with checkov 3.4.20 on eight `terraform-aws-modules` repositories that were not used to fix the scanner
+(rds-aurora, opensearch, batch, memory-db, elb, step-functions, eventbridge, fsx; 224 files):
+
+| checkov findings | matched | missed | extra in tfscan |
+|---|---|---|---|
+| 752 | 708 (94%) | 44 | 85 |
+
+Many of the checks never meet a matching resource in real projects we tried, and are tested only on small fixtures.
+
+Check it on your own code:
+
+```sh
+pip install checkov==3.4.20
+python3 compare.py -d path/to/terraform --checkov "$(command -v checkov)" --tfscan ./tfscan
+```
+
+## Not supported
+
+- checkov's variable renderer and graph engine (the main source of mismatches)
+- Graph checks (`CKV2_*`), IAM checks that need checkov's action database, custom policies
+- Remote and registry modules
+- Providers other than AWS
+
+## Credits and licence
+
+Apache-2.0. Checks and parts of the loading logic are ported from
+[checkov](https://github.com/bridgecrewio/checkov) (Apache-2.0); see [NOTICE](NOTICE) for which files.
+The parser in `hcl/` is a modified copy of [blood-hcl](https://github.com/travisjeffery/blood-hcl)
+by Travis Jeffery (MIT); see [hcl/LICENSE](hcl/LICENSE).
+
+This project is not affiliated with checkov, Bridgecrew or Palo Alto Networks.

@@ -1,0 +1,70 @@
+/// Inline suppressions.
+/// Ported from checkov 3.4.20 (Apache-2.0, see NOTICE):
+///   common/comment/enum.py (COMMENT_REGEX),
+///   terraform/context_parsers/base_parser.py (`_collect_skip_comments`),
+///   terraform/runner.py (`push_skipped_checks_down_from_modules`).
+namespace tfscan
+
+pub struct SkipComment {
+    pub line: u64,
+    pub id: str,
+}
+
+priv fn id_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+}
+
+/// The ids named after the first skip marker on one line.
+priv fn skip_ids(text: str, line: u64, mut out: Vec<SkipComment>) {
+    let start: u64 = 0
+    let found = false
+    for marker in ["checkov:skip=", "bridgecrew:skip=", "cortex:skip="] {
+        for i in 0u64..text.len() {
+            if i + marker.len() > text.len() { break }
+            if text.byte(i) != marker.byte(0) { continue }
+            let same = true
+            for j in 0u64..marker.len() {
+                if text.byte(i + j) != marker.byte(j) {
+                    same = false
+                    break
+                }
+            }
+            if same {
+                if !found || i + marker.len() < start { start = i + marker.len() }
+                found = true
+                break
+            }
+        }
+    }
+    if !found { return }
+    let i = start
+    while i < text.len() && text.byte(i) == ' ' { i += 1 }
+    loop {
+        let begin = i
+        while i < text.len() && id_byte(text.byte(i)) { i += 1 }
+        if i == begin { return }
+        let id: str = text[begin..i].clone()
+        out.push(SkipComment { line, id })
+        if i >= text.len() || text.byte(i) != ',' { return }
+        i += 1
+    }
+}
+
+pub fn collect_skips(source: str) -> Vec<SkipComment> {
+    let out: Vec<SkipComment> = []
+    if !source.contains(":skip=") { return out }
+    let line: u64 = 1
+    for text in source.split("\n") {
+        let owned: str = text.clone()
+        skip_ids(owned, line, mut out)
+        line += 1
+    }
+    out
+}
+
+/// The ids suppressed for a block: comments strictly inside its first and last line.
+pub fn skips_within(comments: Vec<SkipComment>, first: u64, last: u64, mut into: Vec<str>) {
+    for c in comments {
+        if first < c.line && c.line < last { into.push(c.id.clone()) }
+    }
+}

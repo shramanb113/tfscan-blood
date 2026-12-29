@@ -1,0 +1,446 @@
+/// The checks, ported from checkov 3.4.20 (Apache-2.0, see NOTICE): each follows the class of
+/// the same id under terraform/checks/{resource,data}/aws/ and its base classes
+/// base_resource_check.py, base_resource_value_check.py, base_resource_negative_value_check.py.
+namespace tfscan
+
+@derive(Copy)
+pub enum Verdict {
+    Pass
+    Fail
+    /// checkov's UNKNOWN, or a resource type the check does not cover: nothing is reported.
+    Skip
+}
+
+priv fn hand_ids() -> Vec<str> {
+    [
+        "CKV_AWS_8", "CKV_AWS_16", "CKV_AWS_23", "CKV_AWS_37", "CKV_AWS_58", "CKV_AWS_79",
+        "CKV_AWS_96", "CKV_AWS_118", "CKV_AWS_126", "CKV_AWS_129", "CKV_AWS_130", "CKV_AWS_133",
+        "CKV_AWS_135", "CKV_AWS_139", "CKV_AWS_157", "CKV_AWS_162", "CKV_AWS_293", "CKV_AWS_300",
+        "CKV_AWS_304", "CKV_AWS_313", "CKV_AWS_324", "CKV_AWS_325", "CKV_AWS_326", "CKV_AWS_327",
+        "CKV_AWS_338", "CKV_AWS_341", "CKV_AWS_353", "CKV_AWS_394",
+    ]
+}
+
+/// Every implemented check: the hand-ported ones and the generated table.
+pub fn check_ids() -> Vec<str> {
+    let ids = hand_ids()
+    for id in sg_ids() { ids.push(id.clone()) }
+    for id in custom_ids() { ids.push(id.clone()) }
+    for id in table_ids() { ids.push(id.clone()) }
+    ids
+}
+
+/// Whether `id` is a check for this block, whatever its result would be.
+pub fn applies(id: str, res: Res) -> bool {
+    let t: str = res.rtype.clone()
+    if custom_applies(id, res.kind, t) { return true }
+    if res.kind == "data" { return id == "CKV_AWS_394" && t == "aws_availability_zones" }
+    if table_rule(id) is .Some(rule) { return rule.types.contains(t) }
+    if sg_applies(id, t) { return true }
+    let types: Vec<str> = match id {
+        "CKV_AWS_8" => ["aws_launch_configuration", "aws_instance"],
+        "CKV_AWS_23" => [
+            "aws_security_group", "aws_security_group_rule", "aws_db_security_group",
+            "aws_elasticache_security_group", "aws_redshift_security_group",
+            "aws_vpc_security_group_egress_rule", "aws_vpc_security_group_ingress_rule",
+        ],
+        "CKV_AWS_37" | "CKV_AWS_58" => ["aws_eks_cluster"],
+        "CKV_AWS_79" => ["aws_instance", "aws_launch_template", "aws_launch_configuration"],
+        "CKV_AWS_118" | "CKV_AWS_353" => ["aws_db_instance", "aws_rds_cluster_instance"],
+        "CKV_AWS_126" | "CKV_AWS_135" => ["aws_instance"],
+        "CKV_AWS_16" | "CKV_AWS_129" | "CKV_AWS_157" | "CKV_AWS_293" => ["aws_db_instance"],
+        "CKV_AWS_130" => ["aws_subnet"],
+        "CKV_AWS_133" => ["aws_db_instance", "aws_rds_cluster"],
+        "CKV_AWS_300" => ["aws_s3_bucket_lifecycle_configuration"],
+        "CKV_AWS_304" => ["aws_secretsmanager_secret_rotation"],
+        "CKV_AWS_338" => ["aws_cloudwatch_log_group"],
+        "CKV_AWS_341" => ["aws_launch_configuration", "aws_launch_template"],
+        "CKV_AWS_96" | "CKV_AWS_139" | "CKV_AWS_162" | "CKV_AWS_313" | "CKV_AWS_324"
+            | "CKV_AWS_325" | "CKV_AWS_326" | "CKV_AWS_327" => ["aws_rds_cluster"],
+        _ => [],
+    }
+    types.contains(t)
+}
+
+priv fn verdict(ok: bool) -> Verdict { if ok { .Pass } else { .Fail } }
+
+/// Whether unresolved text refers to something checkov treats as a graph reference.
+pub fn refers(text: str) -> bool {
+    text.contains("var.") || text.contains("local.") || text.contains("module.")
+        || text.contains("data.") || text.contains("aws_")
+}
+
+/// checkov's `is_terraform_variable_dependent`.
+priv fn dependent(v: TVal) -> bool {
+    if v is .Unknown(s) {
+        return s.starts_with("var.") || s.starts_with("local.") || s.starts_with("module.")
+            || s.starts_with("data.") || s.starts_with("aws_") || s.starts_with("lookup(")
+            || s.starts_with("list(") || s.starts_with("file(") || s.contains("$")
+    }
+    false
+}
+
+/// The `len(value) == 1` unwrapping both base classes apply.
+priv fn single(v: TVal) -> TVal {
+    if v is .List(xs) {
+        if xs.len() == 1 { return xs[0].clone() }
+    }
+    v.clone()
+}
+
+priv fn missing(v: TVal) -> bool {
+    match v {
+        .Null => true,
+        .List(xs) => xs.len() == 0,
+        _ => false,
+    }
+}
+
+priv fn number_in(v: TVal, allowed: [f64]) -> bool {
+    let n: f64 = match v {
+        .Num(x) => x,
+        .Bool(b) => if b { 1.0 } else { 0.0 },
+        // checkov evaluates a numeric string to a number.
+        .Str(s) => try { std.num.parse_i64(s)?.to_f64() } catch { _ => return false },
+        _ => return false,
+    }
+    for a in allowed {
+        if a == n { return true }
+    }
+    false
+}
+
+/// What `BaseResourceValueCheck` expects of the inspected attribute.
+priv enum Expect {
+    True
+    Any
+    Text(str)
+    Numbers(Vec<f64>)
+}
+
+/// `BaseResourceValueCheck.scan_resource_conf` on the attribute found (if found) at its path.
+priv fn value_check(found: Option<TVal>, expect: Expect, absent: Verdict) -> Verdict {
+    let .Some(raw) = found else { return absent }
+    let v = single(raw)
+    if missing(v) { return absent }
+    if expect is .Any {
+        let empty = if v is .Str(s) { s.is_empty() } else { false }
+        if !empty { return .Pass }
+    }
+    if v is .Unknown(s) {
+        return if refers(s) || dependent(v) { .Skip } else { .Fail }
+    }
+    match expect {
+        .True => verdict(is_true(v) || is_str(v, "true")),
+        .Any => .Fail,
+        .Text(want) => verdict(is_str(v, want)),
+        .Numbers(ns) => verdict(number_in(v, ns.view_of())),
+    }
+}
+
+/// `BaseResourceNegativeValueCheck.scan_resource_conf`.
+priv fn negative_check(found: Option<TVal>, bad: [f64], absent: Verdict) -> Verdict {
+    let .Some(raw) = found else { return absent }
+    let v = single(raw)
+    if missing(v) { return absent }
+    if v is .Unknown(s) {
+        return if refers(s) { .Skip } else { .Pass }
+    }
+    if v is .List(xs) {
+        for x in xs {
+            if number_in(x, bad) { return .Fail }
+        }
+        return .Pass
+    }
+    verdict(!number_in(v, bad))
+}
+
+/// `path/[0]/name`: an attribute of the first block called `path`.
+priv fn nested(conf: TVal, path: str, name: str) -> Option<TVal> {
+    let .Some(b) = block(conf, path) else { return .None }
+    member(b, name)
+}
+
+priv fn security_group_rules(conf: TVal, name: str) -> Verdict {
+    // Only real blocks are inspected; `ingress = [...]` reaches checkov as a list, which passes.
+    if !is_block(conf, name) { return .Pass }
+    for rule in blocks(conf, name) {
+        if !has(rule, "description") { return .Fail }
+    }
+    .Pass
+}
+
+priv fn abort_uploads(conf: TVal) -> Verdict {
+    for rule in blocks(conf, "rule") {
+        if !has(rule, "abort_incomplete_multipart_upload") { continue }
+        let status = member(rule, "status") ?? TVal.Null
+        if !is_str(status, "Enabled") { continue }
+        let narrowed = false
+        for f in blocks(rule, "filter") {
+            let item = block(f, "and") ?? f.clone()
+            if truthy(member(item, "prefix") ?? TVal.Null)
+                || truthy(member(item, "object_size_greater_than") ?? TVal.Null)
+                || truthy(member(item, "object_size_less_than") ?? TVal.Null)
+                || truthy(member(item, "tag") ?? TVal.Null)
+            {
+                narrowed = true
+            }
+        }
+        if !narrowed { return .Pass }
+    }
+    .Fail
+}
+
+/// `rate(N unit)` within 90 days.
+priv fn rate_within(expression: str) -> bool {
+    let n: u64 = 0
+    let i: u64 = 5
+    let digits: u64 = 0
+    while i < expression.len() && expression.byte(i) >= '0' && expression.byte(i) <= '9' {
+        if n < 1_000_000 { n = n * 10 + (expression.byte(i) - '0').to_u64() }
+        digits += 1
+        i += 1
+    }
+    let spaces: u64 = 0
+    while i < expression.len() && expression.byte(i) == ' ' {
+        spaces += 1
+        i += 1
+    }
+    if digits == 0 || spaces == 0 || !expression.ends_with(")") { return false }
+    let unit: str = expression[i..expression.len() - 1].clone()
+    if unit == "day" || unit == "days" { return n <= 90 }
+    if unit == "hour" || unit == "hours" { return n <= 2160 }
+    if unit == "minute" || unit == "minutes" { return n <= 129_600 }
+    false
+}
+
+priv fn rotation(conf: TVal) -> Verdict {
+    let .Some(rules) = block(conf, "rotation_rules") else { return .Fail }
+    if member(rules, "automatically_after_days") is .Some(days) {
+        // `force_int` accepts numeric strings.
+        let n: f64 = match days {
+            .Num(x) => x,
+            .Str(s) => try { std.num.parse_i64(s)?.to_f64() } catch { _ => 1000.0 },
+            _ => 1000.0,
+        }
+        if n <= 90.0 { return .Pass }
+    }
+    if member(rules, "schedule_expression") is .Some(schedule) {
+        let text = text_of(schedule)
+        if text.starts_with("rate(") { return verdict(rate_within(text)) }
+        if text.starts_with("cron(") { return .Pass }
+    }
+    .Fail
+}
+
+priv fn block_encrypted(b: TVal) -> Verdict {
+    let encrypted = member(b, "encrypted") ?? TVal.Null
+    let snapshot = has(b, "snapshot_id")
+    if is_false(encrypted) && !snapshot { return .Fail }
+    if is_true(encrypted) { return .Pass }
+    if snapshot { return .Pass }
+    .Skip
+}
+
+priv fn volumes_encrypted(conf: TVal) -> Verdict {
+    let all = blocks(conf, "root_block_device")
+    if all.len() == 0 { return .Fail }
+    for b in blocks(conf, "ebs_block_device") { all.push(b.clone()) }
+    let unknown = false
+    for b in all {
+        match block_encrypted(b) {
+            .Fail => return .Fail,
+            .Skip => { unknown = true },
+            .Pass => {},
+        }
+    }
+    if unknown { .Skip } else { .Pass }
+}
+
+priv fn control_plane_logging(conf: TVal) -> Verdict {
+    let .Some(logs) = member(conf, "enabled_cluster_log_types") else { return .Fail }
+    let wanted: Vec<str> = ["api", "audit", "authenticator", "controllerManager", "scheduler"]
+    if logs is .List(xs) {
+        for want in wanted {
+            let seen = false
+            for x in xs {
+                if is_str(x, want) { seen = true }
+            }
+            if !seen { return .Fail }
+        }
+        return .Pass
+    }
+    .Fail
+}
+
+priv fn list_contains(conf: TVal, name: str, want: str) -> bool {
+    if member(conf, name) is .Some(v) {
+        if v is .List(xs) {
+            for x in xs {
+                if is_str(x, want) { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Whether the attribute is set to a string in `allowed`.
+priv fn one_of(conf: TVal, name: str, allowed: Vec<str>) -> bool {
+    if member(conf, name) is .Some(v) {
+        for a in allowed {
+            if v is .Str(s) && s == a { return true }
+            if v is .Unknown(s) && s == a { return true }
+        }
+    }
+    false
+}
+
+priv fn attr_true(conf: TVal, name: str) -> Verdict {
+    value_check(member(conf, name), Expect.True, .Fail)
+}
+
+pub fn run_check(id: str, res: Res) -> Verdict {
+    let t: str = res.rtype.clone()
+    let c = res.conf.clone()
+    if custom_applies(id, res.kind, res.rtype) { return run_custom(id, res.rtype, res.conf) }
+    if res.kind == "data" {
+        if id == "CKV_AWS_394" && t == "aws_availability_zones" {
+            for f in blocks(c, "filter") {
+                if one_of(f, "name", ["zone-name", "zone-id"]) { return .Pass }
+            }
+            return .Fail
+        }
+        return .Skip
+    }
+    if sg_applies(id, t) { return run_sg(id, c) }
+    if table_rule(id) is .Some(rule) {
+        return if rule.types.contains(t) { run_rule(rule, c) } else { .Skip }
+    }
+    let db = t == "aws_db_instance"
+    let cluster = t == "aws_rds_cluster"
+    match id {
+        "CKV_AWS_8" if t == "aws_launch_configuration" || t == "aws_instance" => volumes_encrypted(c),
+        "CKV_AWS_16" if db => attr_true(c, "storage_encrypted"),
+        "CKV_AWS_23" if t == "aws_security_group" || t == "aws_security_group_rule"
+            || t == "aws_db_security_group" || t == "aws_elasticache_security_group"
+            || t == "aws_redshift_security_group" || t == "aws_vpc_security_group_egress_rule"
+            || t == "aws_vpc_security_group_ingress_rule" =>
+        {
+            let own = has(c, "description")
+            if has(c, "type") {
+                verdict(own)
+            } else {
+                let out = security_group_rules(c, "egress")
+                let inn = security_group_rules(c, "ingress")
+                verdict(own && (out is .Pass) && (inn is .Pass))
+            }
+        },
+        "CKV_AWS_37" if t == "aws_eks_cluster" => control_plane_logging(c),
+        "CKV_AWS_58" if t == "aws_eks_cluster" => {
+            match nested(c, "encryption_config", "resources") {
+                .None => .Fail,
+                .Some(v) => match v {
+                    .Unknown(s) => if refers(s) { .Skip } else { .Fail },
+                    .List(xs) => verdict(xs.len() == 1 && is_str(xs[0], "secrets")),
+                    .Null => .Fail,
+                    _ => .Fail,
+                },
+            }
+        },
+        "CKV_AWS_79" if t == "aws_instance" || t == "aws_launch_template" || t == "aws_launch_configuration" => {
+            match block(c, "metadata_options") {
+                .None => .Fail,
+                .Some(m) => {
+                    if is_str(member(m, "http_endpoint") ?? TVal.Null, "disabled") {
+                        .Pass
+                    } else {
+                        value_check(member(m, "http_tokens"), Expect.Text("required"), .Fail)
+                    }
+                },
+            }
+        },
+        "CKV_AWS_96" if cluster => {
+            if one_of(c, "engine_mode", ["serverless"]) { .Pass } else { attr_true(c, "storage_encrypted") }
+        },
+        "CKV_AWS_118" if db || t == "aws_rds_cluster_instance" => {
+            value_check(member(c, "monitoring_interval"), Expect.Numbers([1.0, 5.0, 10.0, 15.0, 30.0, 60.0]), .Fail)
+        },
+        "CKV_AWS_126" if t == "aws_instance" => attr_true(c, "monitoring"),
+        "CKV_AWS_129" if db => verdict(truthy(member(c, "enabled_cloudwatch_logs_exports") ?? TVal.Null)),
+        "CKV_AWS_130" if t == "aws_subnet" => {
+            negative_check(member(c, "map_public_ip_on_launch"), [1.0], .Pass)
+        },
+        "CKV_AWS_133" if db || cluster => {
+            match member(c, "backup_retention_period") {
+                .None => .Pass,
+                .Some(v) => {
+                    let unresolved = if v is .Unknown(text) { refers(text) } else { false }
+                    if unresolved {
+                        .Skip
+                    } else {
+                        let n: f64 = match v {
+                            .Num(x) => x,
+                            .Bool(b) => if b { 1.0 } else { 0.0 },
+                            .Str(s) => try { std.num.parse_i64(s)?.to_f64() } catch { _ => 0.0 },
+                            _ => 0.0,
+                        }
+                        verdict(n >= 1.0 && n <= 35.0)
+                    }
+                },
+            }
+        },
+        "CKV_AWS_135" if t == "aws_instance" => attr_true(c, "ebs_optimized"),
+        "CKV_AWS_139" if cluster => attr_true(c, "deletion_protection"),
+        "CKV_AWS_157" if db => attr_true(c, "multi_az"),
+        "CKV_AWS_162" if cluster => attr_true(c, "iam_database_authentication_enabled"),
+        "CKV_AWS_293" if db => attr_true(c, "deletion_protection"),
+        "CKV_AWS_300" if t == "aws_s3_bucket_lifecycle_configuration" => abort_uploads(c),
+        "CKV_AWS_304" if t == "aws_secretsmanager_secret_rotation" => rotation(c),
+        "CKV_AWS_313" if cluster => attr_true(c, "copy_tags_to_snapshot"),
+        "CKV_AWS_324" if cluster => {
+            value_check(member(c, "enabled_cloudwatch_logs_exports"), Expect.Any, .Fail)
+        },
+        "CKV_AWS_325" if cluster => {
+            if has(c, "engine") && !one_of(c, "engine", ["aurora", "aurora-mysql", "mysql"]) {
+                .Skip
+            } else {
+                verdict(list_contains(c, "enabled_cloudwatch_logs_exports", "audit"))
+            }
+        },
+        "CKV_AWS_326" if cluster => {
+            if has(c, "engine") && !one_of(c, "engine", ["aurora", "aurora-mysql"]) {
+                .Skip
+            } else {
+                negative_check(member(c, "backtrack_window"), [0.0], .Fail)
+            }
+        },
+        "CKV_AWS_327" if cluster => value_check(member(c, "kms_key_id"), Expect.Any, .Fail),
+        "CKV_AWS_338" if t == "aws_cloudwatch_log_group" => {
+            match member(c, "retention_in_days") {
+                .None => .Fail,
+                .Some(v) => match v {
+                    .Num(n) => verdict(n == 0.0 || n >= 365.0),
+                    // Python's bool is an int.
+                    .Bool(x) => verdict(!x),
+                    _ => .Skip,
+                },
+            }
+        },
+        "CKV_AWS_341" if t == "aws_launch_configuration" || t == "aws_launch_template" => {
+            value_check(nested(c, "metadata_options", "http_put_response_hop_limit"), Expect.Numbers([1.0]), .Pass)
+        },
+        "CKV_AWS_353" if db || t == "aws_rds_cluster_instance" => {
+            let small = one_of(c, "instance_class", [
+                "db.t2.micro", "db.t2.small", "db.t3.micro", "db.t3.small", "db.t4g.micro", "db.t4g.small",
+            ])
+            if small && one_of(c, "engine", ["mariadb", "mysql", "aws_rds_cluster.default.engine"]) {
+                .Skip
+            } else if one_of(c, "engine", ["db2-se", "db2-ae"]) {
+                .Skip
+            } else {
+                attr_true(c, "performance_insights_enabled")
+            }
+        },
+        _ => .Skip,
+    }
+}

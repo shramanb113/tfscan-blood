@@ -1,0 +1,614 @@
+/// Project loading: discover and parse `.tf` files, instantiate local modules, expand
+/// `count`/`for_each`/`dynamic`, and collect every resource and data block with its resolved body.
+namespace tfscan
+
+pub struct Parsed {
+    pub rel: str,
+    pub body: hcl.Body,
+    pub skips: Vec<SkipComment>,
+}
+
+pub struct Project {
+    pub files: Vec<Parsed>,
+    /// Directory (relative to the scan root, "" for the root) to indices into `files`.
+    pub dirs: Map<str, Vec<u64>>,
+    pub tfvars: Map<str, Vec<u64>>,
+    pub failed: Vec<str>,
+    /// `.tf.json` files, which checkov scans apart from the Terraform modules.
+    pub json: Vec<u64>,
+}
+
+pub struct Res {
+    pub kind: str,
+    pub rtype: str,
+    pub address: str,
+    pub file: str,
+    pub conf: TVal,
+    /// Check ids suppressed by skip comments.
+    pub skipped: Vec<str>,
+}
+
+priv fn parent_of(rel: str) -> str {
+    let cut: u64 = 0
+    for i in 0u64..rel.len() {
+        if rel.byte(i) == '/' { cut = i }
+    }
+    let dir: str = rel[0..cut].clone()
+    dir
+}
+
+priv fn hidden(rel: str) -> bool {
+    for seg in rel.split("/") {
+        if seg.starts_with(".") { return true }
+    }
+    false
+}
+
+priv fn add_to(mut table: Map<str, Vec<u64>>, key: str, id: u64) {
+    let ids: Vec<u64> = table.get_cloned(key) ?? []
+    ids.push(id)
+    table.insert(key.clone(), ids)
+}
+
+pub fn load(root: str) -> Project needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p = Project {
+        files: [],
+        dirs: Map.new<str, Vec<u64>>(),
+        tfvars: Map.new<str, Vec<u64>>(),
+        failed: [],
+        json: [],
+    }
+    let entries = std.fs_ops.walk_dir(root)?
+    for entry in entries {
+        if entry.is_dir { continue }
+        let full: str = entry.path.clone()
+        let is_json = full.ends_with(".tf.json")
+        let is_tf = is_json || full.ends_with(".tf")
+        let is_vars = full.ends_with("terraform.tfvars") || full.ends_with(".auto.tfvars")
+        if !is_tf && !is_vars { continue }
+        let start: u64 = if full.starts_with(root) { root.len() } else { 0 }
+        let tail: str = full[start..].clone()
+        let rel: str = if tail.starts_with("/") { tail[1..].clone() } else { tail }
+        if hidden(rel) { continue }
+        let source: str = try {
+            std.sys.Fs.read_text(full)?
+        } catch {
+            std.sys.IoError { .. } => {
+                p.failed.push("${rel}: unreadable")
+                continue
+            },
+            std.Malformed { .. } => {
+                p.failed.push("${rel}: not UTF-8")
+                continue
+            },
+        }
+        let body: hcl.Body = try {
+            if is_json { hcl.parse_json(source)? } else { hcl.parse(source)? }
+        } catch {
+            pe => {
+                p.failed.push("${rel}: ${pe}")
+                continue
+            },
+        }
+        let id = p.files.len()
+        let dir: str = parent_of(rel).clone()
+        p.files.push(Parsed { rel: rel.clone(), body, skips: collect_skips(source) })
+        if is_json {
+            p.json.push(id)
+        } else if is_tf {
+            add_to(mut p.dirs, dir, id)
+        } else {
+            add_to(mut p.tfvars, dir, id)
+        }
+    }
+    p
+}
+
+priv fn label(b: hcl.Block, i: u64) -> str {
+    if i < b.labels.len() { b.labels[i].value.clone() } else { "" }
+}
+
+priv fn attr_expr(body: hcl.Body, name: str) -> Option<hcl.Expr> {
+    if body.get_attr(name) is .Some(a) { return .Some(a.expr.clone()) }
+    .None
+}
+
+priv fn attr_value(body: hcl.Body, name: str, ctx: Ctx, fns: Map<str, hcl.Func>) -> Option<TVal> {
+    for item in body.items {
+        if item is .Attribute(a) {
+            if a.name == name { return .Some(eval(a.expr, ctx, fns)) }
+        }
+    }
+    .None
+}
+
+priv fn push_block(mut out: Map<str, TVal>, name: str, move value: TVal) {
+    let acc: Vec<TVal> = []
+    if out.get_cloned_str(name) is .Some(prev) {
+        if prev is .List(xs) {
+            for x in xs { acc.push(x.clone()) }
+        } else {
+            acc.push(prev.clone())
+        }
+    }
+    acc.push(value)
+    out.insert(name.clone(), TVal.List(acc))
+}
+
+priv fn with_bind(ctx: Ctx, name: str, move value: TVal) -> Ctx {
+    let next = Ctx {
+        vars: ctx.vars.clone(),
+        locals: ctx.locals.clone(),
+        modules: ctx.modules.clone(),
+        binds: ctx.binds.clone(),
+        called: ctx.called,
+    }
+    next.binds.insert(name.clone(), value)
+    next
+}
+
+priv fn pair_obj(key: TVal, value: TVal) -> TVal {
+    let m: Map<str, TVal> = Map.new<str, TVal>()
+    m.insert("key", key.clone())
+    m.insert("value", value.clone())
+    TVal.Obj(m)
+}
+
+/// Member of a rendered body naming which of its keys were written as blocks.
+pub const BLOCK_NAMES: str = "@blocks"
+
+/// Whether `name` was written as a block (not an attribute) in `conf`.
+pub fn is_block(conf: TVal, name: str) -> bool {
+    if member(conf, BLOCK_NAMES) is .Some(names) { return has(names, name) }
+    false
+}
+
+/// The resolved configuration of one block body.
+pub fn render_body(body: hcl.Body, ctx: Ctx, fns: Map<str, hcl.Func>) -> TVal {
+    render_level(body, ctx, fns, true, true)
+}
+
+/// A data block: checkov merges dynamic blocks into resources only (base_resource_check.py).
+priv fn render_data(body: hcl.Body, ctx: Ctx, fns: Map<str, hcl.Func>) -> TVal {
+    render_level(body, ctx, fns, false, false)
+}
+
+/// `dynamics` is whether checkov renders `dynamic` blocks found here: it does so at the top of
+/// a resource and inside other dynamic content, not inside a plain block.
+priv fn render_level(body: hcl.Body, ctx: Ctx, fns: Map<str, hcl.Func>, dynamics: bool, merge: bool) -> TVal {
+    let out: Map<str, TVal> = Map.new<str, TVal>()
+    let block_names: Map<str, TVal> = Map.new<str, TVal>()
+    for item in body.items {
+        match item {
+            .Attribute(a) => {
+                out.insert(a.name.clone(), eval(a.expr, ctx, fns))
+            },
+            .Block(b) => {
+                let kind = if b.block_type == "dynamic" { label(b, 0) } else { b.block_type.clone() }
+                block_names.insert(kind, TVal.Null)
+                if b.block_type == "dynamic" {
+                    if merge { render_dynamic(mut out, b, ctx, fns, dynamics) }
+                } else {
+                    let inner = render_level(b.body, ctx, fns, false, merge)
+                    let wrapped = if b.labels.len() > 0 {
+                        let m: Map<str, TVal> = Map.new<str, TVal>()
+                        m.insert(label(b, 0), inner)
+                        TVal.Obj(m)
+                    } else {
+                        inner
+                    }
+                    push_block(mut out, b.block_type, wrapped)
+                }
+            },
+        }
+    }
+    if block_names.len() > 0 { out.insert(BLOCK_NAMES.clone(), TVal.Obj(block_names)) }
+    TVal.Obj(out)
+}
+
+/// Ported from checkov 3.4.20 (Apache-2.0, see NOTICE):
+///   terraform/graph_builder/variable_rendering/renderer.py (`_process_dynamic_blocks`),
+///   terraform/parser_functions.py (`process_dynamic_values`).
+/// The iterator is substituted only for a non-empty list of objects; otherwise the content
+/// block is still present, with its iterator references unresolved.
+priv fn render_dynamic(mut out: Map<str, TVal>, b: hcl.Block, ctx: Ctx, fns: Map<str, hcl.Func>, rendered: bool) {
+    let name = label(b, 0)
+    let iterator: str = match attr_expr(b.body, "iterator") {
+        .Some(x) => if x is .Var { name: n, .. } { n.clone() } else { name.clone() },
+        .None => name.clone(),
+    }
+    let each = attr_value(b.body, "for_each", ctx, fns) ?? TVal.Unknown("")
+    let objects: Vec<TVal> = []
+    if rendered {
+        if each is .List(xs) {
+            let all = true
+            for x in xs {
+                if !(x is .Obj(_)) { all = false }
+            }
+            if all {
+                for x in xs { objects.push(x.clone()) }
+            }
+        }
+    }
+    for item in b.body.items {
+        if item is .Block(content) {
+            if content.block_type != "content" { continue }
+            if objects.len() == 0 {
+                push_block(mut out, name, render_level(content.body, ctx, fns, rendered, true))
+                continue
+            }
+            for x in objects {
+                let inner = with_bind(ctx, iterator, pair_obj(x, x))
+                push_block(mut out, name, render_level(content.body, inner, fns, rendered, true))
+            }
+        }
+    }
+}
+
+/// One instance of a block with `count`/`for_each`: its address suffix and bindings.
+priv struct Instance {
+    suffix: str,
+    ctx: Ctx,
+}
+
+priv fn copy_ctx(ctx: Ctx) -> Ctx {
+    Ctx {
+        vars: ctx.vars.clone(),
+        locals: ctx.locals.clone(),
+        modules: ctx.modules.clone(),
+        binds: ctx.binds.clone(),
+        called: ctx.called,
+    }
+}
+
+/// checkov's expansion rules: only a positive integer `count`, a non-empty map or a non-empty list
+/// of strings duplicates a block. Otherwise one unindexed block remains, except that a resource
+/// with `count = 0` reports nothing (`keep_zero` is false) while a module with it is still scanned.
+priv fn expand(body: hcl.Body, ctx: Ctx, fns: Map<str, hcl.Func>, keep_zero: bool) -> Vec<Instance> {
+    let out: Vec<Instance> = []
+    for item in body.items {
+        if item is .Attribute(a) {
+            if a.name == "for_each" && (for_each_unrendered(a.expr) || module_local(a.expr, ctx)) {
+                out.push(Instance { suffix: "", ctx: copy_ctx(ctx) })
+                return out
+            }
+        }
+    }
+    if attr_value(body, "count", ctx, fns) is .Some(count) {
+        if count is .Num(n) {
+            if n == 0.0 && !keep_zero { return out }
+            for i in 0u64..n.to_u64() {
+                let index: Map<str, TVal> = Map.new<str, TVal>()
+                index.insert("index", TVal.Num(i.to_f64()))
+                out.push(Instance { suffix: "[${i}]", ctx: with_bind(ctx, "count", TVal.Obj(index)) })
+            }
+        }
+    } else if attr_value(body, "for_each", ctx, fns) is .Some(each) {
+        if entries(each) is .Some(pairs) {
+            let expandable = true
+            if each is .List(xs) {
+                for x in xs {
+                    if !(x is .Str(_)) { expandable = false }
+                }
+            }
+            if expandable {
+                for pair in pairs {
+                    let key = if each is .List(_) { pair.1.clone() } else { pair.0.clone() }
+                    let suffix: str = "[\""
+                    suffix.push(text_of(key))
+                    suffix.push("\"]")
+                    out.push(Instance { suffix, ctx: with_bind(ctx, "each", pair_obj(key, pair.1)) })
+                }
+            }
+        }
+    }
+    if out.len() == 0 { out.push(Instance { suffix: "", ctx: copy_ctx(ctx) }) }
+    out
+}
+
+/// checkov duplicates `module` blocks only where the caller is a directory it scans directly.
+priv fn expand_call(body: hcl.Body, ctx: Ctx, fns: Map<str, hcl.Func>, depth: u64) -> Vec<Instance> {
+    if depth == 0 { return expand(body, ctx, fns, true) }
+    let out: Vec<Instance> = []
+    out.push(Instance { suffix: "", ctx: copy_ctx(ctx) })
+    out
+}
+
+priv fn is_local_source(src: str) -> bool {
+    src.starts_with("./") || src.starts_with("../")
+}
+
+/// Join a relative module source onto a directory; `.None` when it leaves the scan root.
+pub fn join_dir(dir: str, src: str) -> Option<str> {
+    let parts: Vec<str> = []
+    if dir.len() > 0 {
+        for seg in dir.split("/") { parts.push(seg.clone()) }
+    }
+    for seg in src.split("/") {
+        if seg == "" || seg == "." { continue }
+        if seg == ".." {
+            if parts.len() == 0 { return .None }
+            let _ = try parts.pop()
+        } else {
+            parts.push(seg.clone())
+        }
+    }
+    .Some(std.text.join(parts, "/"))
+}
+
+priv fn module_source(b: hcl.Block) -> Option<str> {
+    let ctx = Ctx.new()
+    let fns: Map<str, hcl.Func> = Map.new<str, hcl.Func>()
+    if attr_value(b.body, "source", ctx, fns) is .Some(v) {
+        if v is .Str(s) { return .Some(s.clone()) }
+    }
+    .None
+}
+
+/// Directories that some local `module` block points at.
+pub fn called_dirs(p: Project) -> Map<str, bool> {
+    let out: Map<str, bool> = Map.new<str, bool>()
+    let keys = p.dirs.keys_view()
+    for k in 0u64..keys.len() {
+        let dir: str = keys[k].clone()
+        let ids: Vec<u64> = p.dirs.get_cloned(dir) ?? []
+        for id in ids {
+            for item in p.files[id].body.items {
+                if item is .Block(b) {
+                    if b.block_type != "module" { continue }
+                    if module_source(b) is .Some(src) {
+                        if is_local_source(src) {
+                            if join_dir(dir, src) is .Some(target) {
+                                if target != dir { out.insert(target, true) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn declare_variables(p: Project, ids: Vec<u64>, args: Map<str, TVal>, mut ctx: Ctx, fns: Map<str, hcl.Func>) {
+    let empty = Ctx.new()
+    for id in ids {
+        for item in p.files[id].body.items {
+            if item is .Block(b) {
+                if b.block_type != "variable" { continue }
+                let name = label(b, 0)
+                if args.get_cloned_str(name) is .Some(given) {
+                    ctx.vars.insert(name, given)
+                } else if attr_value(b.body, "default", empty, fns) is .Some(v) {
+                    // checkov leaves a variable whose default is null unresolved.
+                    if !(v is .Null) { ctx.vars.insert(name, v) }
+                }
+            }
+        }
+    }
+}
+
+priv fn apply_tfvars(p: Project, dir: str, mut ctx: Ctx, fns: Map<str, hcl.Func>) {
+    let ids: Vec<u64> = p.tfvars.get_cloned(dir) ?? []
+    let empty = Ctx.new()
+    for id in ids {
+        for item in p.files[id].body.items {
+            if item is .Attribute(a) {
+                ctx.vars.insert(a.name.clone(), eval(a.expr, empty, fns))
+            }
+        }
+    }
+}
+
+priv fn resolve_locals(p: Project, ids: Vec<u64>, mut ctx: Ctx, fns: Map<str, hcl.Func>) {
+    for _pass in 0..5 {
+        for id in ids {
+            for item in p.files[id].body.items {
+                if item is .Block(b) {
+                    if b.block_type != "locals" { continue }
+                    for member_item in b.body.items {
+                        if member_item is .Attribute(a) {
+                            // checkov does not evaluate a comparison held in a local.
+                            let v = if is_comparison(a.expr) {
+                                TVal.Unknown(hcl.format_expr(a.expr))
+                            } else {
+                                eval(a.expr, ctx, fns)
+                            }
+                            ctx.locals.insert(a.name.clone(), v)
+                            if needs_module(a.expr, ctx) {
+                                ctx.locals.insert("${MODULE_LOCAL}${a.name}", TVal.Bool(true))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Prefix of the marker entry recording that a local depends on a module output.
+priv const MODULE_LOCAL: str = "@module:"
+
+/// Whether `e` is a `local.` reference whose value depends on a module output. checkov leaves
+/// such a `for_each` unrendered and does not duplicate the block.
+priv fn module_local(e: hcl.Expr, ctx: Ctx) -> bool {
+    if e is .AttrAccess { base, name, .. } {
+        if base is .Var { name: root, .. } {
+            if root == "local" {
+                let key = "${MODULE_LOCAL}${name}"
+                return ctx.locals.contains_str(key)
+            }
+        }
+    }
+    false
+}
+
+priv fn needs_module(e: hcl.Expr, ctx: Ctx) -> bool {
+    let text = hcl.format_expr(e)
+    if text.contains("module.") { return true }
+    let names = ctx.locals.keys_view()
+    for i in 0u64..names.len() {
+        let key: str = names[i].clone()
+        if !key.starts_with(MODULE_LOCAL) { continue }
+        let used = "local.${key[MODULE_LOCAL.len()..]}"
+        if text.contains(used) { return true }
+    }
+    false
+}
+
+/// Run one `module` block: returns the value `module.<name>` takes in the caller.
+priv fn call_module(
+    p: Project, dir: str, b: hcl.Block, ctx: Ctx, prefix: str, depth: u64, emit: bool,
+    inherited: Vec<str>, mut out: Vec<Res>, fns: Map<str, hcl.Func>,
+) -> Option<TVal> {
+    let .Some(src) = module_source(b) else { return .None }
+    if !is_local_source(src) || depth >= 4 { return .None }
+    let .Some(target) = join_dir(dir, src) else { return .None }
+    if target == dir || !p.dirs.contains_str(target) { return .None }
+    let name = label(b, 0)
+    let by_key: Map<str, TVal> = Map.new<str, TVal>()
+    let single: Option<TVal> = .None
+    for inst in expand_call(b.body, ctx, fns, depth) {
+        let args: Map<str, TVal> = Map.new<str, TVal>()
+        for item in b.body.items {
+            if item is .Attribute(a) {
+                if a.name == "source" || a.name == "version" || a.name == "count"
+                    || a.name == "for_each" || a.name == "providers" || a.name == "depends_on" { continue }
+                args.insert(a.name.clone(), eval(a.expr, inst.ctx, fns))
+            }
+        }
+        let address = "${prefix}module.${name}${inst.suffix}."
+        let outputs = instantiate(p, target, address, args, depth + 1, emit, inherited, mut out, fns)
+        if inst.suffix == "" {
+            single = .Some(TVal.Obj(outputs))
+        } else {
+            by_key.insert(inst.suffix.clone(), TVal.Obj(outputs))
+        }
+    }
+    if single is .Some(v) { return .Some(v.clone()) }
+    if attr_expr(b.body, "count").is_some() {
+        let list: Vec<TVal> = []
+        for i in 0u64..by_key.len() {
+            let key = "[${i}]"
+            list.push(by_key.get_cloned(key) ?? empty_obj())
+        }
+        return .Some(TVal.List(list))
+    }
+    let keyed: Map<str, TVal> = Map.new<str, TVal>()
+    let keys = by_key.keys_view()
+    let vals = by_key.values_view()
+    for i in 0u64..keys.len() {
+        let k: str = keys[i].clone()
+        if k.len() >= 4 {
+            let bare: str = k[2..k.len() - 2].clone()
+            keyed.insert(bare, vals[i].clone())
+        }
+    }
+    .Some(TVal.Obj(keyed))
+}
+
+/// The resources of `.tf.json` files, as checkov 3.4.20's `terraform_json` framework (Apache-2.0,
+/// see NOTICE: terraform_json/runner.py) reports them: no module, variable or count handling, and
+/// the address is `resource.<name>`.
+pub fn json_resources(p: Project, mut out: Vec<Res>, fns: Map<str, hcl.Func>) {
+    let empty = Ctx.new()
+    for id in p.json {
+        for item in p.files[id].body.items {
+            if item is .Block(b) {
+                if b.block_type != "resource" { continue }
+                let rname = label(b, 1)
+                let skipped: Vec<str> = []
+                out.push(Res {
+                    kind: "resource",
+                    rtype: label(b, 0),
+                    address: "resource.${rname}",
+                    file: p.files[id].rel.clone(),
+                    conf: render_body(b.body, empty, fns),
+                    skipped,
+                })
+            }
+        }
+    }
+}
+
+/// Evaluate the module in `dir`, appending its resources when `emit`, and return its outputs.
+pub fn instantiate(
+    p: Project, dir: str, prefix: str, args: Map<str, TVal>, depth: u64, emit: bool,
+    inherited: Vec<str>, mut out: Vec<Res>, fns: Map<str, hcl.Func>,
+) -> Map<str, TVal> {
+    let ids: Vec<u64> = p.dirs.get_cloned(dir) ?? []
+    let ctx = Ctx.new()
+    ctx.called = depth > 0
+    declare_variables(p, ids, args, mut ctx, fns)
+    if depth == 0 { apply_tfvars(p, dir, mut ctx, fns) }
+    resolve_locals(p, ids, mut ctx, fns)
+
+    // Module outputs can feed locals and other modules' inputs: two rounds settle chains.
+    for _round in 0..2 {
+        let changed = false
+        for id in ids {
+            for item in p.files[id].body.items {
+                if item is .Block(b) {
+                    if b.block_type != "module" { continue }
+                    let value = call_module(p, dir, b, ctx, prefix, depth, false, inherited, mut out, fns)
+                    if value is .Some(v) {
+                        ctx.modules.insert(label(b, 0), v.clone())
+                        changed = true
+                    }
+                }
+            }
+        }
+        if !changed { break }
+        resolve_locals(p, ids, mut ctx, fns)
+    }
+
+    let outputs: Map<str, TVal> = Map.new<str, TVal>()
+    for id in ids {
+        for item in p.files[id].body.items {
+            if item is .Block(b) {
+                if b.block_type == "output" {
+                    if attr_value(b.body, "value", ctx, fns) is .Some(v) {
+                        outputs.insert(label(b, 0), v)
+                    }
+                } else if emit && b.block_type == "module" {
+                    // A module block's suppressions reach the resources beneath it.
+                    let below: Vec<str> = inherited.clone()
+                    skips_within(p.files[id].skips, b.span.start.line, b.span.end.line, mut below)
+                    let _ = call_module(p, dir, b, ctx, prefix, depth, true, below, mut out, fns)
+                } else if emit && (b.block_type == "resource" || b.block_type == "data") {
+                    let rtype = label(b, 0)
+                    let rname = label(b, 1)
+                    let own: Vec<str> = []
+                    skips_within(p.files[id].skips, b.span.start.line, b.span.end.line, mut own)
+                    if b.block_type == "resource" {
+                        for x in inherited { own.push(x.clone()) }
+                    }
+                    // checkov reports data sources unindexed, and not at all with a count of 0.
+                    if b.block_type == "data" {
+                        if expand(b.body, ctx, fns, false).len() == 0 { continue }
+                        out.push(Res {
+                            kind: b.block_type.clone(),
+                            rtype: rtype.clone(),
+                            address: "${prefix}${rtype}.${rname}",
+                            file: p.files[id].rel.clone(),
+                            conf: render_data(b.body, ctx, fns),
+                            skipped: own.clone(),
+                        })
+                        continue
+                    }
+                    for inst in expand(b.body, ctx, fns, false) {
+                        out.push(Res {
+                            kind: b.block_type.clone(),
+                            rtype: rtype.clone(),
+                            address: "${prefix}${rtype}.${rname}${inst.suffix}",
+                            file: p.files[id].rel.clone(),
+                            conf: render_body(b.body, inst.ctx, fns),
+                            skipped: own.clone(),
+                        })
+                    }
+                }
+            }
+        }
+    }
+    outputs
+}

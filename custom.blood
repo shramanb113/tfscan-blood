@@ -1,0 +1,262 @@
+/// Checks with their own scan logic, ported from checkov 3.4.20 (Apache-2.0, see NOTICE), under
+/// terraform/checks/: data/aws/AdminPolicyDocument.py, data/aws/StarActionPolicyDocument.py,
+/// resource/aws/IAMManagedAdminPolicy.py, resource/aws/IAMRoleAllowAssumeFromAccount.py,
+/// resource/aws/ElasticacheReplicationGroupEncryptionAtTransitAuthToken.py,
+/// resource/aws/DynamoDBTablesEncrypted.py, resource/aws/EC2PublicIP.py,
+/// resource/aws/IAMRoleAllowsPublicAssume.py, resource/aws/SQSPolicy.py,
+/// resource/aws/SQSOverlyPermissive.py, resource/aws/SQSQueueEncryption.py.
+namespace tfscan
+
+pub fn custom_ids() -> Vec<str> {
+    ["CKV_AWS_1", "CKV_AWS_31", "CKV_AWS_49", "CKV_AWS_61", "CKV_AWS_119", "CKV_AWS_274",
+        "CKV_AWS_27", "CKV_AWS_60", "CKV_AWS_72", "CKV_AWS_88", "CKV_AWS_387"]
+}
+
+pub fn custom_applies(id: str, kind: str, rtype: str) -> bool {
+    if kind == "data" {
+        return (id == "CKV_AWS_1" || id == "CKV_AWS_49") && rtype == "aws_iam_policy_document"
+    }
+    let types: Vec<str> = match id {
+        "CKV_AWS_31" => ["aws_elasticache_replication_group"],
+        "CKV_AWS_61" | "CKV_AWS_60" => ["aws_iam_role"],
+        "CKV_AWS_27" => ["aws_sqs_queue"],
+        "CKV_AWS_72" | "CKV_AWS_387" => ["aws_sqs_queue_policy"],
+        "CKV_AWS_88" => ["aws_instance", "aws_launch_template"],
+        "CKV_AWS_119" => ["aws_dynamodb_table"],
+        "CKV_AWS_274" => [
+            "aws_iam_role", "aws_iam_policy_attachment", "aws_iam_role_policy_attachment",
+            "aws_iam_user_policy_attachment", "aws_iam_group_policy_attachment",
+            "aws_ssoadmin_managed_policy_attachment",
+        ],
+        _ => [],
+    }
+    types.contains(rtype)
+}
+
+/// The elements of a list, or the value itself.
+priv fn elements(v: TVal) -> Vec<TVal> {
+    let out: Vec<TVal> = []
+    if v is .List(xs) {
+        for x in xs { out.push(x.clone()) }
+    } else {
+        out.push(v.clone())
+    }
+    out
+}
+
+priv fn starred(statement: TVal, name: str) -> bool {
+    let .Some(v) = member(statement, name) else { return false }
+    for x in elements(v) {
+        if is_str(x, "*") { return true }
+    }
+    false
+}
+
+priv fn allows(statement: TVal, null_too: bool) -> bool {
+    let .Some(effect) = member(statement, "effect") else { return true }
+    is_str(effect, "Allow") || (null_too && effect is .Null)
+}
+
+/// `full` also requires `*` among the resources.
+priv fn policy_document(conf: TVal, full: bool) -> Verdict {
+    let .Some(statements) = member(conf, "statement") else { return .Pass }
+    for block in elements(statements) {
+        for statement in elements(block) {
+            if allows(statement, !full) && starred(statement, "actions")
+                && (!full || starred(statement, "resources")) {
+                return .Fail
+            }
+        }
+    }
+    .Pass
+}
+
+priv fn admin_policy(rtype: str, conf: TVal) -> Verdict {
+    let admin = "arn:aws:iam::aws:policy/AdministratorAccess"
+    if rtype == "aws_iam_role" {
+        let .Some(arns) = member(conf, "managed_policy_arns") else { return .Pass }
+        if arns is .Str(s) { return if s.contains(admin) { .Fail } else { .Pass } }
+        for x in elements(arns) {
+            if is_str(x, admin) { return .Fail }
+        }
+        return .Pass
+    }
+    let name = if rtype == "aws_ssoadmin_managed_policy_attachment" { "managed_policy_arn" } else { "policy_arn" }
+    let .Some(arn) = member(conf, name) else { return .Pass }
+    if is_str(arn, admin) { .Fail } else { .Pass }
+}
+
+/// Twelve digits, or the root ARN of an account, at the start (`re.match`).
+priv fn account(principal: str) -> bool {
+    let prefix = "arn:aws:iam::"
+    let at: u64 = if principal.starts_with(prefix) { prefix.len() } else { 0 }
+    if principal.len() < at + 12 { return false }
+    let digits: str = principal[at..at + 12].clone()
+    for i in 0u64..12u64 {
+        let c = digits.byte(i)
+        if c < '0' || c > '9' { return false }
+    }
+    if at == 0 { return true }
+    let rest: str = principal[at + 12..principal.len()].clone()
+    rest.starts_with(":root")
+}
+
+/// checkov's `extract_policy_dict`; JSON text is also an HCL expression.
+priv fn policy_of(v: TVal, fns: Map<str, hcl.Func>) -> Option<TVal> {
+    match v {
+        .Obj(_) => .Some(v.clone()),
+        .Str(s) => {
+            let source: str = "policy = ${s}"
+            try {
+                let body = hcl.parse(source)?
+                member(render_body(body, Ctx.new(), fns), "policy")
+            } catch {
+                _ => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn assume_role(conf: TVal) -> Verdict {
+    let .Some(raw) = member(conf, "assume_role_policy") else { return .Skip }
+    let fns: Map<str, hcl.Func> = Map.new<str, hcl.Func>()
+    let .Some(policy) = policy_of(raw, fns) else { return .Pass }
+    let .Some(statements) = member(policy, "Statement") else { return .Pass }
+    if !(statements is .List(_)) { return .Skip }
+    for statement in elements(statements) {
+        if !(statement is .Obj(_)) { return .Skip }
+        if member(statement, "Effect") is .Some(effect) {
+            if is_str(effect, "Deny") { continue }
+        }
+        let .Some(principal) = member(statement, "Principal") else { continue }
+        let .Some(accounts) = member(principal, "AWS") else { continue }
+        for a in elements(accounts) {
+            if a is .Str(s) {
+                if account(s) { return .Fail }
+            }
+        }
+    }
+    .Pass
+}
+
+priv fn encrypted_table(conf: TVal) -> Verdict {
+    let .Some(sse) = member(conf, "server_side_encryption") else { return .Fail }
+    let blocks = elements(sse)
+    if blocks.len() == 0 { return .Fail }
+    let .Some(enabled) = member(blocks[0], "enabled") else { return .Fail }
+    if enabled is .Bool(on) {
+        if on && member(blocks[0], "kms_key_arn").is_some() { return .Pass }
+    }
+    .Fail
+}
+
+priv fn transit_token(conf: TVal) -> Verdict {
+    let .Some(transit) = member(conf, "transit_encryption_enabled") else { return .Fail }
+    if sg_truthy(transit)
+        && (member(conf, "auth_token").is_some() || member(conf, "user_group_ids").is_some()) {
+        return .Pass
+    }
+    .Fail
+}
+
+priv fn public_assume(conf: TVal) -> Verdict {
+    let .Some(raw) = member(conf, "assume_role_policy") else { return .Pass }
+    let fns: Map<str, hcl.Func> = Map.new<str, hcl.Func>()
+    let .Some(policy) = policy_of(raw, fns) else { return .Pass }
+    let .Some(statements) = member(policy, "Statement") else { return .Pass }
+    if !(statements is .List(_)) { return .Pass }
+    for statement in elements(statements) {
+        if !(statement is .Obj(_)) { return .Pass }
+        if member(statement, "Effect") is .Some(effect) {
+            if is_str(effect, "Deny") { continue }
+        }
+        // A statement without a principal raises in checkov, which then passes.
+        let .Some(principal) = member(statement, "Principal") else { return .Pass }
+        let .Some(accounts) = member(principal, "AWS") else { continue }
+        for a in elements(accounts) {
+            if is_str(a, "*") { return .Fail }
+        }
+    }
+    .Pass
+}
+
+/// The `policy` attribute when it is a document rather than text.
+priv fn document(conf: TVal) -> Option<TVal> {
+    let .Some(policy) = member(conf, "policy") else { return .None }
+    if policy is .Obj(_) { return .Some(policy) }
+    let fns: Map<str, hcl.Func> = Map.new<str, hcl.Func>()
+    policy_of(policy, fns)
+}
+
+priv fn first_statement_star(conf: TVal) -> Verdict {
+    let .Some(policy) = document(conf) else { return .Pass }
+    let .Some(statements) = member(policy, "Statement") else { return .Skip }
+    let .List(xs) = statements else { return .Skip }
+    if xs.len() == 0 { return .Skip }
+    if !(xs[0] is .Obj(_)) { return .Pass }
+    let .Some(action) = member(xs[0], "Action") else { return .Skip }
+    if is_str(action, "*") { .Fail } else { .Pass }
+}
+
+priv fn open_queue(conf: TVal) -> Verdict {
+    let .Some(policy) = document(conf) else { return .Pass }
+    let .Some(statements) = member(policy, "Statement") else { return .Pass }
+    if !(statements is .List(_)) { return .Pass }
+    for statement in elements(statements) {
+        let .Some(effect) = member(statement, "Effect") else { continue }
+        if !is_str(effect, "Allow") { continue }
+        let .Some(action) = member(statement, "Action") else { continue }
+        let queue_action = false
+        for a in elements(action) {
+            if a is .Str(name) {
+                if name == "*" || name.starts_with("sqs:") || name.starts_with("SQS:") { queue_action = true }
+            }
+        }
+        if !queue_action || member(statement, "Condition").is_some() { continue }
+        let .Some(principal) = member(statement, "Principal") else { continue }
+        if is_str(principal, "*") { return .Fail }
+        let .Some(accounts) = member(principal, "AWS") else { continue }
+        for a in elements(accounts) {
+            if is_str(a, "*") { return .Fail }
+        }
+    }
+    .Pass
+}
+
+priv fn encrypted_queue(conf: TVal) -> Verdict {
+    if member(conf, "sqs_managed_sse_enabled") is .Some(sse) {
+        if sg_truthy(sse) { return .Pass }
+    }
+    let .Some(key) = member(conf, "kms_master_key_id") else { return .Fail }
+    if sg_truthy(key) { .Pass } else { .Fail }
+}
+
+priv fn public_ip(rtype: str, conf: TVal) -> Verdict {
+    let path = if rtype == "aws_instance" {
+        "associate_public_ip_address"
+    } else {
+        "network_interfaces/[0]/associate_public_ip_address"
+    }
+    let values: Vec<TVal> = []
+    values.push(TVal.Bool(true))
+    let types: Vec<str> = []
+    run_rule(Rule { types, path: path.clone(), negative: true, values, any_value: false, absent: .Pass }, conf)
+}
+
+pub fn run_custom(id: str, rtype: str, conf: TVal) -> Verdict {
+    match id {
+        "CKV_AWS_1" => policy_document(conf, true),
+        "CKV_AWS_49" => policy_document(conf, false),
+        "CKV_AWS_31" => transit_token(conf),
+        "CKV_AWS_61" => assume_role(conf),
+        "CKV_AWS_119" => encrypted_table(conf),
+        "CKV_AWS_274" => admin_policy(rtype, conf),
+        "CKV_AWS_27" => encrypted_queue(conf),
+        "CKV_AWS_60" => public_assume(conf),
+        "CKV_AWS_72" => first_statement_star(conf),
+        "CKV_AWS_88" => public_ip(rtype, conf),
+        "CKV_AWS_387" => open_queue(conf),
+        _ => .Skip,
+    }
+}

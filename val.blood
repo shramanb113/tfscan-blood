@@ -1,0 +1,178 @@
+/// Values as checkov sees them after variable rendering: a value is either known, or the text of
+/// the expression that could not be resolved.
+namespace tfscan
+
+pub enum TVal {
+    Null
+    Bool(bool)
+    Num(f64)
+    Str(str)
+    List(Vec<TVal>)
+    Obj(Map<str, TVal>)
+    Unknown(str)
+}
+
+pub fn empty_obj() -> TVal { .Obj(Map.new<str, TVal>()) }
+
+/// The member `key` of an object, cloned.
+pub fn member(v: TVal, key: str) -> Option<TVal> {
+    if v is .Obj(m) {
+        return m.get_cloned_str(key)
+    }
+    .None
+}
+
+pub fn has(v: TVal, key: str) -> bool {
+    if v is .Obj(m) { return m.get_view_str(key).is_some() }
+    false
+}
+
+/// The first element of a list, or the value itself when it is not a list.
+pub fn first(v: TVal) -> TVal {
+    if v is .List(xs) {
+        if xs.len() > 0 { return xs[0].clone() }
+    }
+    v.clone()
+}
+
+/// `conf[name][0]`: an attribute's value, or the first block of that name.
+pub fn attr(conf: TVal, name: str) -> Option<TVal> {
+    if member(conf, name) is .Some(v) { return .Some(v) }
+    .None
+}
+
+/// The first block (or map attribute) called `name`.
+pub fn block(conf: TVal, name: str) -> Option<TVal> {
+    if member(conf, name) is .Some(v) {
+        let head = first(v)
+        if head is .Obj(_) { return .Some(head) }
+    }
+    .None
+}
+
+/// Every block called `name`.
+pub fn blocks(conf: TVal, name: str) -> Vec<TVal> {
+    let out: Vec<TVal> = []
+    if member(conf, name) is .Some(v) {
+        if v is .List(xs) {
+            for x in xs {
+                if x is .Obj(_) { out.push(x.clone()) }
+            }
+        } else if v is .Obj(_) {
+            out.push(v.clone())
+        }
+    }
+    out
+}
+
+/// Python truthiness, with an unresolved expression counting as a non-empty string.
+pub fn truthy(v: TVal) -> bool {
+    match v {
+        .Null => false,
+        .Bool(b) => b,
+        .Num(n) => n != 0.0,
+        .Str(s) => s.len() > 0,
+        .List(xs) => xs.len() > 0,
+        .Obj(m) => m.len() > 0,
+        .Unknown(_) => true,
+    }
+}
+
+pub fn is_true(v: TVal) -> bool {
+    match v {
+        .Bool(b) => b,
+        .Num(n) => n == 1.0,
+        _ => false,
+    }
+}
+
+pub fn is_false(v: TVal) -> bool {
+    match v {
+        .Bool(b) => !b,
+        .Num(n) => n == 0.0,
+        _ => false,
+    }
+}
+
+/// The string form of a known string or unresolved expression.
+pub fn text_of(v: TVal) -> str {
+    match v {
+        .Str(s) => s.clone(),
+        .Unknown(s) => s.clone(),
+        .Num(n) => hcl.format_number(n),
+        .Bool(b) => if b { "True" } else { "False" },
+        _ => "",
+    }
+}
+
+pub fn is_str(v: TVal, want: str) -> bool {
+    if v is .Str(s) { return s == want }
+    false
+}
+
+pub fn is_known(v: TVal) -> bool {
+    match v {
+        .Unknown(_) => false,
+        .List(xs) => {
+            for x in xs {
+                if !is_known(x) { return false }
+            }
+            true
+        },
+        .Obj(m) => {
+            let vals = m.values_view()
+            for i in 0u64..vals.len() {
+                if !is_known(vals[i]) { return false }
+            }
+            true
+        },
+        _ => true,
+    }
+}
+
+pub fn to_hcl(v: TVal) -> hcl.Value {
+    match v {
+        .Null => hcl.Value.Null,
+        .Bool(b) => hcl.Value.Bool(b),
+        .Num(n) => hcl.Value.Number(n),
+        .Str(s) => hcl.Value.String(s.clone()),
+        .Unknown(s) => hcl.Value.String(s.clone()),
+        .List(xs) => {
+            let out: Vec<hcl.Value> = []
+            for x in xs { out.push(to_hcl(x)) }
+            hcl.Value.Tuple(out)
+        },
+        .Obj(m) => {
+            let out: Map<str, hcl.Value> = Map.new<str, hcl.Value>()
+            let keys = m.keys_view()
+            let vals = m.values_view()
+            for i in 0u64..keys.len() {
+                out.insert(keys[i].clone(), to_hcl(vals[i]))
+            }
+            hcl.Value.Object(out)
+        },
+    }
+}
+
+pub fn from_hcl(v: hcl.Value) -> TVal {
+    match v {
+        .Null => TVal.Null,
+        .Bool(b) => TVal.Bool(b),
+        .Number(n) => TVal.Num(n),
+        .String(s) => TVal.Str(s.clone()),
+        .Tuple(xs) => {
+            let out: Vec<TVal> = []
+            for x in xs { out.push(from_hcl(x)) }
+            TVal.List(out)
+        },
+        .Object(m) => {
+            let out: Map<str, TVal> = Map.new<str, TVal>()
+            let keys = m.keys_view()
+            let vals = m.values_view()
+            for i in 0u64..keys.len() {
+                out.insert(keys[i].clone(), from_hcl(vals[i]))
+            }
+            TVal.Obj(out)
+        },
+    }
+}

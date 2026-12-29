@@ -1,0 +1,136 @@
+/// `--watch`: poll the tree's modification times and report what changed between full scans.
+/// (Not part of the checkov port.)
+namespace tfscan
+
+/// Every input file with its modification time, size and inode, so edits, additions, removals
+/// and rename-over saves all change the result.
+priv fn snapshot(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found: Vec<str> = []
+    let entries = std.fs_ops.walk_dir(root)?
+    for entry in entries {
+        if entry.is_dir { continue }
+        let path: str = entry.path.clone()
+        if !(path.ends_with(".tf") || path.ends_with(".tf.json") || path.ends_with(".tfvars")) { continue }
+        try {
+            let st = std.sys.Fs.stat(path)?
+            found.push("${path}|${st.modified.ns}|${st.len}|${st.inode}")
+        } catch {
+            // Gone between the walk and the stat: the next poll sees the new state.
+            std.sys.IoError { .. } => {},
+        }
+    }
+    found.sort()
+    std.text.join(found, "\n")
+}
+
+priv fn pause(millis: u64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.nanos(millis * 1_000_000))
+}
+
+priv fn line_set(lines: Vec<str>) -> Map<str, bool> {
+    let out: Map<str, bool> = Map.new<str, bool>()
+    for line in lines { out.insert(line.clone(), true) }
+    out
+}
+
+priv fn passed_form(line: str) -> str {
+    let parts: Vec<str> = []
+    for part in line.split(" FAILED ") { parts.push(part.clone()) }
+    std.text.join(parts, " PASSED ")
+}
+
+/// A file that does not parse keeps its earlier results, so a half-written save does not look
+/// like a batch of fixed findings.
+priv fn keep_unparsed(mut now: Vec<str>, before: Vec<str>, failed: Vec<str>) {
+    for failure in failed {
+        let rel: str = ""
+        for part in failure.split(": ") {
+            rel = part.clone()
+            break
+        }
+        let field = " ${rel} "
+        let have = line_set(now)
+        for line in before {
+            if line.contains(field) && !have.contains_str(line) { now.push(line.clone()) }
+        }
+    }
+    now.sort()
+}
+
+priv fn report(before: Vec<str>, now: Vec<str>) -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let old = line_set(before)
+    let new = line_set(now)
+    let changes: Vec<str> = []
+    for line in now {
+        if line.contains(" FAILED ") && !old.contains_str(line) { changes.push("NEW   ${line}") }
+    }
+    for line in before {
+        if !line.contains(" FAILED ") || new.contains_str(line) { continue }
+        if new.contains_str(passed_form(line)) {
+            changes.push("FIXED ${line}")
+        } else {
+            changes.push("GONE  ${line}")
+        }
+    }
+    emit(changes)?
+    changes.len()
+}
+
+priv fn failing(lines: Vec<str>) -> u64 {
+    let n: u64 = 0
+    for line in lines {
+        if line.contains(" FAILED ") { n += 1 }
+    }
+    n
+}
+
+/// Runs until interrupted.
+pub fn watch(root: str, selected: Vec<str>)
+needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let seen = snapshot(root)?
+    let started = std.sys.Clock.now()
+    let first = scan(root, selected)?
+    let took = (std.sys.Clock.now() - started) / 1_000_000
+    for failure in first.failed {
+        std.sys.Stdio.eprintln("tfscan: parse failed: ${failure}")
+    }
+    let current: Vec<str> = first.lines.clone()
+    let failures: Vec<str> = []
+    for line in current {
+        if line.contains(" FAILED ") { failures.push(line.clone()) }
+    }
+    emit(failures)?
+    let intro = "watching ${root}: ${failures.len()} failing, scanned in ${took} ms (Ctrl+C to stop)\n"
+    std.sys.Stdio.write_out(intro)?
+
+    let running = true
+    while running {
+        pause(300)
+        try {
+            let next = snapshot(root)?
+            if next == seen { continue }
+            // Wait for the writer to settle.
+            pause(100)
+            let settled = snapshot(root)?
+            if settled != next { continue }
+            let begin = std.sys.Clock.now()
+            let result = scan(root, selected)?
+            let ms = (std.sys.Clock.now() - begin) / 1_000_000
+            for failure in result.failed {
+                std.sys.Stdio.eprintln("tfscan: parse failed, keeping earlier results: ${failure}")
+            }
+            let lines: Vec<str> = result.lines.clone()
+            keep_unparsed(mut lines, current, result.failed)
+            let changed = report(current, lines)?
+            let count = failing(lines)
+            let summary = "rescanned in ${ms} ms: ${changed} changes, ${count} failing\n"
+            std.sys.Stdio.write_out(summary)?
+            current = lines.clone()
+            seen = settled.clone()
+        } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("tfscan: ${path}: ${kind} (still watching)")
+            },
+        }
+    }
+}

@@ -1,0 +1,213 @@
+/// Evaluator for the generated rules in table.blood.
+/// Ported from checkov 3.4.20 (Apache-2.0, see NOTICE):
+///   terraform/checks/resource/base_resource_value_check.py,
+///   terraform/checks/resource/base_resource_negative_value_check.py.
+namespace tfscan
+
+pub struct Rule {
+    pub types: Vec<str>,
+    pub path: str,
+    pub negative: bool,
+    /// Expected values, or forbidden ones when `negative`.
+    pub values: Vec<TVal>,
+    /// Whether `values` also held ANY_VALUE.
+    pub any_value: bool,
+    /// Result when the attribute or block is missing.
+    pub absent: Verdict,
+}
+
+priv fn path_index(seg: str) -> Option<u64> {
+    if !seg.starts_with("[") || !seg.ends_with("]") { return .None }
+    let digits: str = seg[1..seg.len() - 1].clone()
+    try {
+        .Some(std.num.parse_i64(digits)?.to_u64())
+    } catch {
+        _ => .None,
+    }
+}
+
+priv fn wrapped(move v: TVal) -> TVal {
+    let xs: Vec<TVal> = []
+    xs.push(v)
+    TVal.List(xs)
+}
+
+/// A member as checkov's configuration holds it: blocks are lists, and every attribute is
+/// wrapped in a list of one.
+priv fn child(node: TVal, name: str) -> Option<TVal> {
+    let .Some(v) = member(node, name) else { return .None }
+    if is_block(node, name) { return .Some(v.clone()) }
+    .Some(wrapped(v.clone()))
+}
+
+/// `dpath.get(conf, path)`.
+priv fn lookup(conf: TVal, segs: Vec<str>) -> Option<TVal> {
+    let node = conf.clone()
+    for seg in segs {
+        if path_index(seg) is .Some(n) {
+            if node is .List(xs) {
+                if n >= xs.len() { return .None }
+                let next = xs[n].clone()
+                node = next
+            } else {
+                return .None
+            }
+        } else {
+            let .Some(next) = child(node, seg) else { return .None }
+            node = next.clone()
+        }
+    }
+    .Some(node)
+}
+
+/// Every node reached by the named segments through any list element (the `**/attribute` search).
+priv fn occurrences(node: TVal, names: Vec<str>, at: u64, mut out: Vec<TVal>) {
+    if at == names.len() {
+        out.push(node.clone())
+        return
+    }
+    if node is .List(xs) {
+        for x in xs { occurrences(x, names, at, mut out) }
+        return
+    }
+    if child(node, names[at]) is .Some(next) { occurrences(next, names, at + 1, mut out) }
+}
+
+/// checkov evaluates the strings "true", "false" and whole numbers while rendering.
+priv fn evaluated(v: TVal) -> TVal {
+    if v is .Str(s) {
+        if s == "true" { return TVal.Bool(true) }
+        if s == "false" { return TVal.Bool(false) }
+        return try {
+            TVal.Num(std.num.parse_i64(s)?.to_f64())
+        } catch {
+            _ => v.clone(),
+        }
+    }
+    if v is .List(xs) {
+        let out: Vec<TVal> = []
+        for x in xs { out.push(evaluated(x)) }
+        return TVal.List(out)
+    }
+    v.clone()
+}
+
+priv fn number(v: TVal) -> Option<f64> {
+    match v {
+        .Num(n) => .Some(n),
+        .Bool(b) => .Some(if b { 1.0 } else { 0.0 }),
+        _ => .None,
+    }
+}
+
+/// Python `==` (a bool is a number).
+priv fn equal(a: TVal, b: TVal) -> bool {
+    if number(a) is .Some(x) {
+        if number(b) is .Some(y) { return x == y }
+        return false
+    }
+    match a {
+        .Null => b is .Null,
+        .Str(s) => is_str(b, s),
+        .List(xs) => {
+            if b is .List(ys) {
+                if xs.len() != ys.len() { return false }
+                for i in 0u64..xs.len() {
+                    if !equal(xs[i], ys[i]) { return false }
+                }
+                return true
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn expected(v: TVal, values: Vec<TVal>) -> bool {
+    let normal = evaluated(v)
+    for want in values {
+        if equal(v, want) || equal(normal, evaluated(want)) { return true }
+    }
+    false
+}
+
+/// Whether a value still names a graph reference anywhere inside it.
+priv fn has_reference(v: TVal) -> bool {
+    match v {
+        .Unknown(s) => refers(s),
+        .List(xs) => {
+            for x in xs {
+                if has_reference(x) { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn variable_dependent(v: TVal) -> bool {
+    if v is .Unknown(s) {
+        return s.starts_with("var.") || s.starts_with("local.") || s.starts_with("module.")
+            || s.starts_with("data.") || s.starts_with("aws_") || s.contains("$")
+    }
+    false
+}
+
+priv fn unwrap_one(v: TVal) -> TVal {
+    if v is .List(xs) {
+        if xs.len() == 1 { return xs[0].clone() }
+    }
+    v.clone()
+}
+
+priv fn empty_value(v: TVal) -> bool {
+    match v {
+        .Null => true,
+        .List(xs) => xs.len() == 0,
+        _ => false,
+    }
+}
+
+pub fn run_rule(rule: Rule, conf: TVal) -> Verdict {
+    let segs: Vec<str> = []
+    let names: Vec<str> = []
+    for part in rule.path.split("/") {
+        let seg: str = part.clone()
+        if !path_index(seg).is_some() { names.push(seg.clone()) }
+        segs.push(seg)
+    }
+    let found = lookup(conf, segs)
+    if rule.negative {
+        let .Some(raw) = found else { return rule.absent }
+        let v = unwrap_one(raw)
+        if empty_value(v) { return rule.absent }
+        if has_reference(v) { return .Skip }
+        if v is .List(xs) {
+            for x in xs {
+                if expected(x, rule.values) { return .Fail }
+            }
+        }
+        if rule.any_value || expected(v, rule.values) { return .Fail }
+        return .Pass
+    }
+    if found is .Some(raw) {
+        let v = unwrap_one(raw)
+        if empty_value(v) { return rule.absent }
+        if rule.any_value {
+            let blank = if v is .Str(s) { s.is_empty() } else { false }
+            if !blank { return .Pass }
+        }
+        if variable_dependent(v) { return .Skip }
+        if expected(v, rule.values) { return .Pass }
+        if has_reference(v) { return .Skip }
+        return .Fail
+    }
+    let nodes: Vec<TVal> = []
+    occurrences(conf, names, 0, mut nodes)
+    for node in nodes {
+        let v = unwrap_one(node)
+        if expected(v, rule.values) { return .Pass }
+        if variable_dependent(v) { return .Skip }
+    }
+    rule.absent
+}

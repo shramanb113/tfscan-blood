@@ -1,0 +1,567 @@
+/// Partial evaluation of Terraform expressions: resolve what variables, locals and local module
+/// outputs allow, and keep everything else as unresolved text.
+namespace tfscan
+
+pub struct Ctx {
+    pub vars: Map<str, TVal>,
+    pub locals: Map<str, TVal>,
+    pub modules: Map<str, TVal>,
+    pub binds: Map<str, TVal>,
+    /// Whether this is inside a called module.
+    pub called: bool,
+}
+
+pub fn Ctx.new() -> Ctx {
+    Ctx {
+        vars: Map.new<str, TVal>(),
+        locals: Map.new<str, TVal>(),
+        modules: Map.new<str, TVal>(),
+        binds: Map.new<str, TVal>(),
+        called: false,
+    }
+}
+
+priv fn bound(ctx: Ctx, name: str, move value: TVal) -> Ctx {
+    let next = Ctx {
+        vars: ctx.vars.clone(),
+        locals: ctx.locals.clone(),
+        modules: ctx.modules.clone(),
+        binds: ctx.binds.clone(),
+        called: ctx.called,
+    }
+    next.binds.insert(name.clone(), value)
+    next
+}
+
+priv fn unknown(e: hcl.Expr) -> TVal {
+    .Unknown(hcl.format_expr(e))
+}
+
+pub fn eval(e: hcl.Expr, ctx: Ctx, fns: Map<str, hcl.Func>) -> TVal {
+    match e {
+        .Null { .. } => TVal.Null,
+        .Bool { value, .. } => TVal.Bool(value),
+        .Number { value, .. } => TVal.Num(value),
+        .String { value, .. } => TVal.Str(value.clone()),
+        .Template { parts, .. } => eval_template(parts, ctx, fns),
+        .Var { name, .. } => {
+            if ctx.binds.get_cloned_str(name) is .Some(v) { return v }
+            unknown(e)
+        },
+        .TupleCons { elems, .. } => {
+            let out: Vec<TVal> = []
+            for x in elems { out.push(eval(x, ctx, fns)) }
+            TVal.List(out)
+        },
+        .ObjectCons { items, .. } => {
+            let out: Map<str, TVal> = Map.new<str, TVal>()
+            for item in items {
+                let key: str = match item.key {
+                    .Ident { name, .. } => name.clone(),
+                    .Expr { expr, .. } => text_of(eval(expr, ctx, fns)),
+                }
+                out.insert(key, eval(item.value, ctx, fns))
+            }
+            TVal.Obj(out)
+        },
+        .Unary { op, operand, .. } => {
+            let v = eval(operand, ctx, fns)
+            match v {
+                // checkov cannot evaluate `!`; the text keeps no reference once variables render.
+                .Bool(b) if op is .Not => TVal.Unknown(if b { "!True" } else { "!False" }),
+                .Num(n) if op is .Neg => TVal.Num(0.0 - n),
+                _ => unknown(e),
+            }
+        },
+        .Binary { op, left, right, .. } => {
+            // The same expression stored in a local or argument stays unresolved.
+            if is_and_comparison(e) { return unknown(e) }
+            let a = eval(left, ctx, fns)
+            let b = eval(right, ctx, fns)
+            // checkov renders references as strings before applying `&&`/`||` with Python's
+            // `and`/`or`, and the string "False" is truthy: `&&` yields the right operand and
+            // `||` the left one whenever the left operand is a plain reference.
+            // Inside a called module, two true references joined by `&&` stay unresolved.
+            if op is .And && ctx.called && is_ref_to(left, "var") && is_ref_to(right, "var")
+                && a is .Bool(true) && b is .Bool(true)
+            {
+                return unknown(e)
+            }
+            if (op is .And | .Or) && is_reference(left) && a is .Bool(_) && b is .Bool(_) {
+                return if op is .And { b } else { a }
+            }
+            // A conjunction left unresolved above is still truthy text to the next `&&`.
+            if op is .And && is_reference(left) && a is .Unknown(text) && text.contains("&&") && b is .Bool(_) {
+                return b
+            }
+            binary(op, a, b) ?? unknown(e)
+        },
+        .Conditional { cond, then_expr, else_expr, .. } => {
+            // checkov splits a condition's text at the first operator, which leaves
+            // `x && a > b ? ...` truthy whatever the operands are.
+            if is_and_comparison(cond) { return eval(then_expr, ctx, fns) }
+            // checkov substitutes references into an `&&` chain as text; the branch taken is
+            // then decided by the first plain operand (see `chain_cond`).
+            let c = chain_cond(cond, ctx, fns) ?? eval(cond, ctx, fns)
+            match c {
+                .Bool(x) => if x { eval(then_expr, ctx, fns) } else { eval(else_expr, ctx, fns) },
+                .Str(s) if s == "true" => eval(then_expr, ctx, fns),
+                .Str(s) if s == "false" => eval(else_expr, ctx, fns),
+                _ => unknown(e),
+            }
+        },
+        .FuncCall { name, args, expand_final, .. } => call(e, name, args, expand_final, ctx, fns),
+        .AttrAccess { base, name, .. } => {
+            if base is .Var { name: root, .. } {
+                if ctx.binds.get_view_str(root) is .None {
+                    let table: Option<TVal> = if root == "var" {
+                        ctx.vars.get_cloned(name)
+                    } else if root == "local" {
+                        ctx.locals.get_cloned(name)
+                    } else if root == "module" {
+                        ctx.modules.get_cloned(name)
+                    } else {
+                        .None
+                    }
+                    return table ?? unknown(e)
+                }
+            }
+            let v = eval(base, ctx, fns)
+            member(v, name) ?? unknown(e)
+        },
+        .LegacyIndex { base, index, .. } => {
+            let v = eval(base, ctx, fns)
+            if v is .List(xs) {
+                if index < xs.len() { return xs[index].clone() }
+            }
+            unknown(e)
+        },
+        .Index { base, key, .. } => {
+            let v = eval(base, ctx, fns)
+            let k = eval(key, ctx, fns)
+            index_of(v, k) ?? unknown(e)
+        },
+        .AttrSplat { base, steps, .. } => splat(e, base, steps, ctx, fns),
+        .FullSplat { base, steps, .. } => splat(e, base, steps, ctx, fns),
+        .ForTuple { key_var, val_var, coll, val_expr, cond, .. } => {
+            let c = eval(coll, ctx, fns)
+            let pairs = entries(c)
+            match pairs {
+                .None => unknown(e),
+                .Some(ps) => {
+                    let out: Vec<TVal> = []
+                    for p in ps {
+                        let inner = bound(ctx, val_var, p.1.clone())
+                        if key_var is .Some(kv) { inner.binds.insert(kv.clone(), p.0.clone()) }
+                        if cond is .Some(cx) {
+                            let keep = eval(cx, inner, fns)
+                            if !(keep is .Bool(_)) { return unknown(e) }
+                            if !truthy(keep) { continue }
+                        }
+                        out.push(eval(val_expr, inner, fns))
+                    }
+                    TVal.List(out)
+                },
+            }
+        },
+        .ForObject { key_var, val_var, coll, key_expr, val_expr, group, cond, .. } => {
+            let c = eval(coll, ctx, fns)
+            let pairs = entries(c)
+            match pairs {
+                .None => unknown(e),
+                .Some(ps) => {
+                    let out: Map<str, TVal> = Map.new<str, TVal>()
+                    for p in ps {
+                        let inner = bound(ctx, val_var, p.1.clone())
+                        if key_var is .Some(kv) { inner.binds.insert(kv.clone(), p.0.clone()) }
+                        if cond is .Some(cx) {
+                            let keep = eval(cx, inner, fns)
+                            if !(keep is .Bool(_)) { return unknown(e) }
+                            if !truthy(keep) { continue }
+                        }
+                        let k = eval(key_expr, inner, fns)
+                        if k is .Unknown(_) { return unknown(e) }
+                        let v = eval(val_expr, inner, fns)
+                        let ks = text_of(k)
+                        if group {
+                            let acc: Vec<TVal> = []
+                            if out.get_view_str(ks) is .Some(prev) {
+                                if prev is .List(xs) {
+                                    for x in xs { acc.push(x.clone()) }
+                                }
+                            }
+                            acc.push(v)
+                            out.insert(ks, TVal.List(acc))
+                        } else {
+                            out.insert(ks, v)
+                        }
+                    }
+                    TVal.Obj(out)
+                },
+            }
+        },
+    }
+}
+
+priv fn is_and_comparison(e: hcl.Expr) -> bool {
+    if e is .Binary { op, right, .. } {
+        if op is .And {
+            if right is .Binary { op: inner, .. } { return inner is .Eq | .Ne | .Lt | .Le | .Gt | .Ge }
+        }
+    }
+    false
+}
+
+priv fn is_ref_to(e: hcl.Expr, root: str) -> bool {
+    if e is .AttrAccess { base, .. } {
+        if base is .Var { name, .. } { return name == root }
+    }
+    false
+}
+
+priv fn collect_and(e: hcl.Expr, mut out: Vec<hcl.Expr>) {
+    if e is .Binary { op, left, right, .. } {
+        if op is .And {
+            collect_and(left, mut out)
+            collect_and(right, mut out)
+            return
+        }
+    }
+    out.push(e.clone())
+}
+
+/// The value checkov reaches for a condition written directly as an `&&` chain: a trailing
+/// literal `true` leaves it truthy; otherwise leading `local.` operands drop out and the first
+/// remaining operand decides. `.None` when the condition is not such a chain.
+priv fn chain_cond(e: hcl.Expr, ctx: Ctx, fns: Map<str, hcl.Func>) -> Option<TVal> {
+    if e is .Binary { op, right, .. } {
+        if !(op is .And) { return .None }
+        if right is .Bool { value, .. } {
+            if value { return .Some(TVal.Bool(true)) }
+        }
+    } else {
+        return .None
+    }
+    let ops: Vec<hcl.Expr> = []
+    collect_and(e, mut ops)
+    let i = 0u64
+    while i + 1 < ops.len() && is_ref_to(ops[i], "local") { i = i + 1 }
+    if !is_ref_to(ops[i], "var") && !is_ref_to(ops[i], "local") { return .None }
+    let v = eval(ops[i], ctx, fns)
+    if v is .Bool(_) { return .Some(v) }
+    .None
+}
+
+/// Whether checkov leaves a `for_each` expression unrendered, so the block is not duplicated:
+/// an object `for` comprehension (also inside a call such as `merge`), or a conditional whose
+/// condition contains a comparison.
+pub fn for_each_unrendered(e: hcl.Expr) -> bool {
+    match e {
+        .ForObject { .. } => true,
+        .FuncCall { args, .. } => {
+            for a in args {
+                if for_each_unrendered(a) { return true }
+            }
+            false
+        },
+        .Conditional { cond, .. } => has_comparison(cond),
+        _ => false,
+    }
+}
+
+pub fn is_comparison(e: hcl.Expr) -> bool {
+    if e is .Binary { op, .. } { return op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge }
+    false
+}
+
+priv fn has_comparison(e: hcl.Expr) -> bool {
+    if is_comparison(e) { return true }
+    if e is .Binary { left, right, .. } { return has_comparison(left) || has_comparison(right) }
+    false
+}
+
+priv fn is_reference(e: hcl.Expr) -> bool {
+    match e {
+        .AttrAccess { .. } => true,
+        .Var { .. } => true,
+        _ => false,
+    }
+}
+
+/// The `(key, value)` pairs a `for` or `for_each` would visit, or `.None` when unresolved.
+pub fn entries(c: TVal) -> Option<Vec<(TVal, TVal)>> {
+    match c {
+        .List(xs) => {
+            let out: Vec<(TVal, TVal)> = []
+            for i in 0u64..xs.len() {
+                out.push((TVal.Num(i.to_f64()), xs[i].clone()))
+            }
+            .Some(out)
+        },
+        .Obj(m) => {
+            let out: Vec<(TVal, TVal)> = []
+            let keys: Vec<str> = []
+            let kv = m.keys_view()
+            for i in 0u64..kv.len() { keys.push(kv[i].clone()) }
+            keys.sort()
+            for k in keys {
+                if m.get_cloned_str(k) is .Some(v) {
+                    out.push((TVal.Str(k.clone()), v))
+                }
+            }
+            .Some(out)
+        },
+        _ => .None,
+    }
+}
+
+priv fn index_of(v: TVal, k: TVal) -> Option<TVal> {
+    match v {
+        .List(xs) => {
+            if k is .Num(n) {
+                if n >= 0.0 && n.to_u64() < xs.len() { return .Some(xs[n.to_u64()].clone()) }
+            }
+            .None
+        },
+        .Obj(_) => {
+            if k is .Unknown(_) { return .None }
+            member(v, text_of(k))
+        },
+        _ => .None,
+    }
+}
+
+priv fn splat(e: hcl.Expr, base: hcl.Expr, steps: Vec<hcl.SplatStep>, ctx: Ctx, fns: Map<str, hcl.Func>) -> TVal {
+    let v = eval(base, ctx, fns)
+    let items: Vec<TVal> = []
+    match v {
+        .Null => return TVal.List([]),
+        .Unknown(_) => return unknown(e),
+        .List(xs) => {
+            for x in xs { items.push(x.clone()) }
+        },
+        _ => items.push(v.clone()),
+    }
+    let out: Vec<TVal> = []
+    for item in items {
+        let cur = item.clone()
+        for step in steps {
+            match step {
+                .Attr { name, .. } => {
+                    let .Some(next) = member(cur, name) else { return unknown(e) }
+                    cur = next
+                },
+                .LegacyIndex { index, .. } => {
+                    let .Some(next) = index_of(cur, TVal.Num(index.to_f64())) else { return unknown(e) }
+                    cur = next
+                },
+                .Index { key, .. } => {
+                    let .Some(next) = index_of(cur, eval(key, ctx, fns)) else { return unknown(e) }
+                    cur = next
+                },
+            }
+        }
+        out.push(cur)
+    }
+    TVal.List(out)
+}
+
+priv fn binary(op: hcl.BinaryOp, a: TVal, b: TVal) -> Option<TVal> {
+    if op is .And {
+        if a is .Bool(x) && !x { return .Some(TVal.Bool(false)) }
+        if b is .Bool(y) && !y { return .Some(TVal.Bool(false)) }
+        if a is .Bool(_) && b is .Bool(_) { return .Some(TVal.Bool(true)) }
+        return .None
+    }
+    if op is .Or {
+        if a is .Bool(x) && x { return .Some(TVal.Bool(true)) }
+        if b is .Bool(y) && y { return .Some(TVal.Bool(true)) }
+        if a is .Bool(_) && b is .Bool(_) { return .Some(TVal.Bool(false)) }
+        return .None
+    }
+    // An unresolved variable compares as unequal to null.
+    if op is .Ne | .Eq && (a is .Unknown(_) && b is .Null || a is .Null && b is .Unknown(_)) {
+        return .Some(TVal.Bool(op is .Ne))
+    }
+    if a is .Unknown(_) { return .None }
+    if b is .Unknown(_) { return .None }
+    if op is .Eq { return .Some(TVal.Bool(hcl_eq(a, b))) }
+    if op is .Ne { return .Some(TVal.Bool(!hcl_eq(a, b))) }
+    let .Num(x) = a else { return .None }
+    let .Num(y) = b else { return .None }
+    match op {
+        .Lt => .Some(TVal.Bool(x < y)),
+        .Le => .Some(TVal.Bool(x <= y)),
+        .Gt => .Some(TVal.Bool(x > y)),
+        .Ge => .Some(TVal.Bool(x >= y)),
+        .Add => .Some(TVal.Num(x + y)),
+        .Sub => .Some(TVal.Num(x - y)),
+        .Mul => .Some(TVal.Num(x * y)),
+        .Div => if y == 0.0 { .None } else { .Some(TVal.Num(x / y)) },
+        _ => .None,
+    }
+}
+
+priv fn hcl_eq(a: TVal, b: TVal) -> bool {
+    to_hcl(a) == to_hcl(b)
+}
+
+priv fn eval_template(parts: Vec<hcl.TemplatePart>, ctx: Ctx, fns: Map<str, hcl.Func>) -> TVal {
+    if parts.len() == 1 {
+        if parts[0] is .Interp { expr, .. } { return eval(expr, ctx, fns) }
+    }
+    let out: str = ""
+    let resolved: bool = true
+    for part in parts {
+        match part {
+            .Literal { value, .. } => out.push(value),
+            .Interp { expr, .. } => {
+                let v = eval(expr, ctx, fns)
+                match v {
+                    .Str(s) => out.push(s),
+                    .Num(n) => out.push(hcl.format_number(n)),
+                    .Bool(b) => out.push(if b { "true" } else { "false" }),
+                    _ => {
+                        resolved = false
+                        out.push("$")
+                        out.push("{")
+                        out.push(hcl.format_expr(expr))
+                        out.push("}")
+                    },
+                }
+            },
+            .If { cond, then_parts, else_parts, .. } => {
+                let c = eval(cond, ctx, fns)
+                if c is .Bool(x) {
+                    let sub = if x { eval_template(then_parts, ctx, fns) } else { eval_template(else_parts, ctx, fns) }
+                    if sub is .Unknown(_) { resolved = false }
+                    out.push(text_of(sub))
+                } else {
+                    resolved = false
+                }
+            },
+            .For { .. } => {
+                resolved = false
+            },
+        }
+    }
+    if resolved { TVal.Str(out) } else { TVal.Unknown(out) }
+}
+
+priv fn of_known_var(text: str, ctx: Ctx) -> bool {
+    if !text.starts_with("var.") { return false }
+    let name: str = ""
+    let tail: str = text[4..].clone()
+    for part in tail.split(".") {
+        name = part.clone()
+        break
+    }
+    ctx.vars.contains_str(name)
+}
+
+/// The text checkov is left with for a `try` over an unbound instance key: resolved references
+/// have been substituted, so only arguments that stay unknown can still name a variable.
+priv fn unrendered_try(args: Vec<hcl.Expr>, ctx: Ctx, fns: Map<str, hcl.Func>) -> str {
+    let text: str = "try(each.value"
+    for a in args {
+        if eval(a, ctx, fns) is .Unknown(inner) {
+            // A member missing from a known variable still has the variable substituted.
+            if !inner.contains("each.") && !of_known_var(inner, ctx) {
+                text.push(", ")
+                text.push(inner)
+            }
+        }
+    }
+    text.push(")")
+    text
+}
+
+priv fn call(
+    e: hcl.Expr, name: str, args: Vec<hcl.Expr>, expand_final: bool, ctx: Ctx, fns: Map<str, hcl.Func>,
+) -> TVal {
+    if name == "try" {
+        for a in args {
+            let v = eval(a, ctx, fns)
+            // checkov leaves the whole call unrendered when an argument needs an instance
+            // key that was never bound.
+            if v is .Unknown(_) && !ctx.binds.contains_str("each")
+                && hcl.format_expr(a).contains("each.")
+            {
+                return TVal.Unknown(unrendered_try(args, ctx, fns))
+            }
+            if !(v is .Unknown(_)) { return v }
+        }
+        return unknown(e)
+    }
+    let vals: Vec<TVal> = []
+    for a in args { vals.push(eval(a, ctx, fns)) }
+    if expand_final && vals.len() > 0 {
+        let last = vals[vals.len() - 1].clone()
+        let .List(xs) = last else { return unknown(e) }
+        let spread: Vec<TVal> = []
+        for i in 0u64..vals.len() - 1 { spread.push(vals[i].clone()) }
+        for x in xs { spread.push(x.clone()) }
+        vals = spread
+    }
+    // Shape-only functions keep their unresolved elements.
+    if name == "toset" || name == "tolist" || name == "tomap" || name == "sensitive" || name == "nonsensitive" {
+        if vals.len() == 1 { return vals[0].clone() }
+    }
+    if name == "jsonencode" {
+        if vals.len() == 1 { return vals[0].clone() }
+    }
+    if name == "merge" {
+        let out: Map<str, TVal> = Map.new<str, TVal>()
+        for v in vals {
+            match v {
+                .Null => {},
+                .Obj(m) => {
+                    let keys = m.keys_view()
+                    let items = m.values_view()
+                    for i in 0u64..keys.len() { out.insert(keys[i].clone(), items[i].clone()) }
+                },
+                _ => return unknown(e),
+            }
+        }
+        return TVal.Obj(out)
+    }
+    if name == "concat" {
+        let out: Vec<TVal> = []
+        for v in vals {
+            let .List(xs) = v else { return unknown(e) }
+            for x in xs { out.push(x.clone()) }
+        }
+        return TVal.List(out)
+    }
+    if name == "lookup" && vals.len() >= 2 {
+        if vals[0] is .Obj(_) && !(vals[1] is .Unknown(_)) {
+            if member(vals[0], text_of(vals[1])) is .Some(v) { return v }
+            if vals.len() == 3 { return vals[2].clone() }
+        }
+        return unknown(e)
+    }
+    if name == "length" && vals.len() == 1 {
+        return match vals[0] {
+            .List(xs) => TVal.Num(xs.len().to_f64()),
+            .Obj(m) => TVal.Num(m.len().to_f64()),
+            .Str(s) => TVal.Num(s.len().to_f64()),
+            _ => unknown(e),
+        }
+    }
+    if name == "element" && vals.len() == 2 {
+        if vals[0] is .List(xs) && vals[1] is .Num(n) && xs.len() > 0 && n >= 0.0 {
+            return xs[n.to_u64() % xs.len()].clone()
+        }
+        return unknown(e)
+    }
+    let plain: Vec<hcl.Value> = []
+    for v in vals {
+        if !is_known(v) { return unknown(e) }
+        plain.push(to_hcl(v))
+    }
+    if fns.get_view_str(name) is .Some(f) {
+        let res = f.invoke(plain)
+        if res is .Ok(v) { return from_hcl(v) }
+    }
+    unknown(e)
+}

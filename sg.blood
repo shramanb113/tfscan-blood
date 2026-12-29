@@ -1,0 +1,163 @@
+/// Security group checks, ported from checkov 3.4.20 (Apache-2.0, see NOTICE):
+///   terraform/checks/resource/aws/AbsSecurityGroupUnrestrictedIngress.py,
+///   terraform/checks/resource/aws/AbsSecurityGroupUnrestrictedEgress.py
+///   and their subclasses SecurityGroupUnrestricted{Ingress22,Ingress3389,Ingress80,IngressAny,EgressAny}.py.
+namespace tfscan
+
+priv struct SgCheck {
+    egress: bool,
+    port: f64,
+}
+
+priv fn sg_check(id: str) -> Option<SgCheck> {
+    match id {
+        "CKV_AWS_24" => .Some(SgCheck { egress: false, port: 22.0 }),
+        "CKV_AWS_25" => .Some(SgCheck { egress: false, port: 3389.0 }),
+        "CKV_AWS_260" => .Some(SgCheck { egress: false, port: 80.0 }),
+        "CKV_AWS_277" => .Some(SgCheck { egress: false, port: 0.0 - 1.0 }),
+        "CKV_AWS_382" => .Some(SgCheck { egress: true, port: 0.0 - 1.0 }),
+        _ => .None,
+    }
+}
+
+pub fn sg_ids() -> Vec<str> {
+    ["CKV_AWS_24", "CKV_AWS_25", "CKV_AWS_260", "CKV_AWS_277", "CKV_AWS_382"]
+}
+
+pub fn sg_applies(id: str, rtype: str) -> bool {
+    let .Some(check) = sg_check(id) else { return false }
+    rtype == "aws_security_group" || rtype == "aws_security_group_rule"
+        || rtype == if check.egress { "aws_vpc_security_group_egress_rule" } else { "aws_vpc_security_group_ingress_rule" }
+}
+
+priv fn sg_truthy(v: TVal) -> bool {
+    match v {
+        .Null => false,
+        .Bool(b) => b,
+        .Num(n) => n != 0.0,
+        .Str(s) => !s.is_empty(),
+        .List(xs) => xs.len() > 0,
+        _ => true,
+    }
+}
+
+/// checkov's `force_int`; a missing attribute gives none.
+priv fn port_of(conf: TVal, name: str) -> Option<f64> {
+    let .Some(v) = member(conf, name) else { return .None }
+    let first: TVal = v.clone()
+    if v is .List(xs) {
+        if xs.len() == 0 { return .None }
+        first = xs[0].clone()
+    }
+    match first {
+        .Num(n) => .Some(n),
+        .Bool(b) => .Some(if b { 1.0 } else { 0.0 }),
+        .Str(s) => try {
+            .Some(std.num.parse_i64(s)?.to_f64())
+        } catch {
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+/// Whether the value, or an element of it, is `want`.
+priv fn holds(v: TVal, want: str) -> bool {
+    if v is .List(xs) {
+        for x in xs {
+            if is_str(x, want) { return true }
+        }
+        return false
+    }
+    is_str(v, want)
+}
+
+priv fn violates(conf: TVal, port: f64) -> bool {
+    let from = port_of(conf, "from_port")
+    let to = port_of(conf, "to_port")
+    if from is .Some(f) {
+        if to is .Some(t) {
+            if f == 0.0 && t == 0.0 { to = .Some(65535.0) }
+        }
+    }
+    if member(conf, "prefix_list_ids") is .Some(ids) {
+        let empty = if ids is .List(xs) { xs.len() == 0 } else { false }
+        if !empty { return false }
+    }
+    let covered = false
+    if from is .Some(f) {
+        if to is .Some(t) {
+            if f <= port && port <= t { covered = true }
+            if f == 0.0 && t == 65535.0 {
+                if member(conf, "protocol") is .Some(p) {
+                    if holds(p, "-1") { covered = true }
+                }
+            }
+        }
+    }
+    if !covered { return false }
+
+    let v4_name = if member(conf, "cidr_blocks").is_some() { "cidr_blocks" } else { "cidr_ipv4" }
+    let has_v4 = false
+    if member(conf, v4_name) is .Some(v4) {
+        if holds(v4, "0.0.0.0/0") { return true }
+        has_v4 = if v4 is .List(xs) { xs.len() > 0 } else { true }
+    }
+    let v6_name = if member(conf, "ipv6_cidr_blocks").is_some() { "ipv6_cidr_blocks" } else { "cidr_ipv6" }
+    let has_v6 = false
+    if member(conf, v6_name) is .Some(v6) {
+        has_v6 = true
+        if v6 is .List(xs) {
+            for x in xs {
+                if is_str(x, "::/0") || is_str(x, "0000:0000:0000:0000:0000:0000:0000:0000/0") { return true }
+            }
+        }
+    }
+    !has_v6 && !has_v4 && !member(conf, "security_groups").is_some()
+        && !member(conf, "source_security_group_id").is_some()
+}
+
+priv fn allows_self(conf: TVal) -> bool {
+    let .Some(v) = member(conf, "self") else { return false }
+    if v is .List(xs) {
+        return if xs.len() > 0 { sg_truthy(xs[0]) } else { false }
+    }
+    sg_truthy(v)
+}
+
+/// The inline rules, in order: the first `self` rule passes the group, the first violating one fails it.
+priv fn scan_rules(rules: TVal, port: f64, mut decided: Vec<bool>) {
+    if rules is .List(xs) {
+        for x in xs {
+            if decided.len() > 0 { return }
+            scan_rules(x, port, mut decided)
+        }
+        return
+    }
+    if rules is .Obj(_) {
+        if allows_self(rules) {
+            decided.push(true)
+        } else if violates(rules, port) {
+            decided.push(false)
+        }
+    }
+}
+
+pub fn run_sg(id: str, conf: TVal) -> Verdict {
+    let .Some(check) = sg_check(id) else { return .Skip }
+    let direction = if check.egress { "egress" } else { "ingress" }
+    if member(conf, direction) is .Some(rules) {
+        let decided: Vec<bool> = []
+        scan_rules(rules, check.port, mut decided)
+        return if decided.len() > 0 && !decided[0] { .Fail } else { .Pass }
+    }
+    if member(conf, "type") is .Some(kind) {
+        if !holds(kind, direction) { return .Skip }
+        if allows_self(conf) { return .Pass }
+        return if violates(conf, check.port) { .Fail } else { .Pass }
+    }
+    if member(conf, "from_port").is_some() || member(conf, "to_port").is_some() {
+        if violates(conf, check.port) { return .Fail }
+    }
+    .Pass
+}
