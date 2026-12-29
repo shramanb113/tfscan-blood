@@ -68,8 +68,13 @@ I'm not done with it. I'll keep developing tfscan, and the goal is to make it as
 
 ## How I built it
 
-With Claude Code. What I care about is that you don't have to take its word, or mine: both tools ran
-on the same input, and you can do that yourself with `compare.py`.
+With Claude Code, a coding agent. Blood isn't a language you sit down and learn by hand, the way
+you'd learn Go. The way I see it, it's made for agents first: the repo ships a
+[skill for coding agents](https://github.com/anomalyco/blood/tree/HEAD/skills/blood), and the
+README hands you a prompt to paste into one. So I wrote it the way it's meant to be written.
+
+You don't have to take the agent's word for anything, or mine. Both tools ran on the same input,
+and you can do that yourself with `compare.py`.
 
 ## Try it
 
