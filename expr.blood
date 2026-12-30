@@ -222,8 +222,16 @@ priv fn ref_name(e: hcl.Expr) -> Option<str> {
     .None
 }
 
-/// Whether every operand of an `&&`/`||` expression is a variable, a local, a literal or a
-/// comparison, which is where checkov's text substitution is modelled.
+/// The reference an operand of a logical chain substitutes: itself, or the one it negates.
+priv fn operand_name(e: hcl.Expr) -> Option<str> {
+    if e is .Unary { op, operand, .. } {
+        if op is .Not { return ref_name(operand) }
+    }
+    ref_name(e)
+}
+
+/// Whether every operand of an `&&`/`||` expression is a variable, a local (possibly negated),
+/// a literal or a comparison, which is where checkov's text substitution is modelled.
 priv fn is_logical_chain(e: hcl.Expr) -> bool {
     match e {
         .Binary { op, left, right, .. } => {
@@ -231,18 +239,32 @@ priv fn is_logical_chain(e: hcl.Expr) -> bool {
             op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge
         },
         .Bool { .. } => true,
-        _ => ref_name(e).is_some(),
+        _ => operand_name(e).is_some(),
     }
+}
+
+/// The boolean a `var.x` or `local.y` reference currently holds.
+priv fn ctx_value(name: str, ctx: Ctx) -> Option<bool> {
+    let v: Option<TVal> = if name.starts_with("var.") {
+        ctx.vars.get_cloned(name[4..])
+    } else {
+        ctx.locals.get_cloned(name[6..])
+    }
+    if v is .Some(x) {
+        if x is .Bool(b) { return .Some(b) }
+    }
+    .None
 }
 
 /// The position among `ops` of the reference checkov substitutes first: the lowest ranked one
 /// with a known boolean value.
-priv fn first_substituted(ops: Vec<hcl.Expr>, ctx: Ctx, fns: Map<str, hcl.Func>) -> Option<u64> {
+priv fn first_substituted(ops: Vec<hcl.Expr>, negations: bool, ctx: Ctx) -> Option<u64> {
     let best: Option<u64> = .None
     let best_rank: u64 = 0
     for i in 0u64..ops.len() {
-        let .Some(name) = ref_name(ops[i]) else { continue }
-        if !(eval(ops[i], ctx, fns) is .Bool(_)) { continue }
+        let found = if negations { operand_name(ops[i]) } else { ref_name(ops[i]) }
+        let .Some(name) = found else { continue }
+        if !(ctx_value(name, ctx) is .Some(_)) { continue }
         let rank = ctx.ranks.get_cloned(name) ?? 0
         if best.is_none() || rank < best_rank {
             best = .Some(i)
@@ -253,22 +275,27 @@ priv fn first_substituted(ops: Vec<hcl.Expr>, ctx: Ctx, fns: Map<str, hcl.Func>)
 }
 
 /// checkov's value for an `&&`/`||` expression outside a condition. Substituting the last
-/// operand of an `&&` chain first leaves its value; of an `||` chain, leaves the text of the
-/// others, which then render in turn. Every other order ends unresolved.
+/// operand of an `&&` chain first leaves its value; any operand of an `||` chain but the first
+/// leaves the first one's text, which then renders. Every other order ends unresolved.
 /// (checkov 3.4.20 evaluate_terraform.py, `replace_string_value` and `evaluate_compare`.)
 priv fn logical(e: hcl.Expr, ctx: Ctx, fns: Map<str, hcl.Func>) -> Option<TVal> {
-    let .Binary { op, left, right, .. } = e else { return .None }
+    let .Binary { op, right, .. } = e else { return .None }
     let and_chain = op is .And
     let ops: Vec<hcl.Expr> = []
     collect_chain(e, and_chain, mut ops)
     for x in ops {
-        if ref_name(x).is_none() { return .None }
+        if operand_name(x).is_none() { return .None }
     }
-    let .Some(i) = first_substituted(ops, ctx, fns) else { return .None }
-    if i + 1 != ops.len() { return .None }
-    if and_chain { return .Some(eval(right, ctx, fns)) }
-    let rest = eval(left, ctx, fns)
-    if rest is .Bool(_) { return .Some(rest) }
+    let .Some(i) = first_substituted(ops, true, ctx) else { return .None }
+    // Substituting into the `!` operand before the last leaves only the last one's text.
+    let negated = and_chain && i + 2 == ops.len() && ref_name(ops[i]).is_none()
+    if and_chain {
+        if i + 1 != ops.len() && !negated { return .None }
+        return .Some(eval(right, ctx, fns))
+    }
+    if i == 0 { return .None }
+    let head = eval(ops[0], ctx, fns)
+    if head is .Bool(_) { return .Some(head) }
     .None
 }
 
@@ -276,7 +303,7 @@ priv fn logical(e: hcl.Expr, ctx: Ctx, fns: Map<str, hcl.Func>) -> Option<TVal> 
 /// operand substituted first decides it. A trailing literal `true` keeps an `&&` truthy.
 /// `.None` when the condition is not such a chain.
 priv fn chain_cond(e: hcl.Expr, ctx: Ctx, fns: Map<str, hcl.Func>) -> Option<TVal> {
-    let .Binary { op, left, right, .. } = e else { return .None }
+    let .Binary { op, right, .. } = e else { return .None }
     if !(op is .And | .Or) { return .None }
     let and_chain = op is .And
     if and_chain {
@@ -286,11 +313,11 @@ priv fn chain_cond(e: hcl.Expr, ctx: Ctx, fns: Map<str, hcl.Func>) -> Option<TVa
     }
     let ops: Vec<hcl.Expr> = []
     collect_chain(e, and_chain, mut ops)
-    let .Some(i) = first_substituted(ops, ctx, fns) else { return .None }
+    let .Some(i) = first_substituted(ops, false, ctx) else { return .None }
     if and_chain { return .Some(eval(ops[i], ctx, fns)) }
-    if i + 1 != ops.len() { return .Some(TVal.Bool(true)) }
-    let rest = eval(left, ctx, fns)
-    if rest is .Bool(_) { return .Some(rest) }
+    if i == 0 { return .Some(TVal.Bool(true)) }
+    let head = eval(ops[0], ctx, fns)
+    if head is .Bool(_) { return .Some(head) }
     .None
 }
 

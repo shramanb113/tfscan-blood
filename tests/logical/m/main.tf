@@ -21,3 +21,16 @@ resource "aws_cloudwatch_log_group" "l_three" { count = local.l_three ? 1 : 0 }
 resource "aws_cloudwatch_log_group" "d_and" { count = var.create && var.other ? 1 : 0 }
 resource "aws_cloudwatch_log_group" "d_nand" { count = var.nope && var.create ? 1 : 0 }
 resource "aws_cloudwatch_log_group" "d_or" { count = var.create || var.nope ? 1 : 0 }
+
+variable "layer" { default = false }
+variable "role" { default = true }
+
+locals {
+  l_not = var.create && var.other && !var.layer && var.role
+  l_any = var.layer || var.nope || var.create
+}
+
+resource "aws_cloudwatch_log_group" "l_not" { count = local.l_not ? 1 : 0 }
+resource "aws_cloudwatch_log_group" "l_any" { count = local.l_any ? 1 : 0 }
+resource "aws_cloudwatch_log_group" "d_not" { count = local.l_nand && !var.layer ? 1 : 0 }
+resource "aws_cloudwatch_log_group" "d_any" { count = var.layer || var.nope || var.create ? 1 : 0 }
