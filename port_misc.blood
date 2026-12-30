@@ -1,0 +1,420 @@
+/// Network ACLs, hard-coded secrets, data sources, the provider block and OIDC trust policies
+/// (Apache-2.0, see NOTICE; the patterns are checkov's common/util/secrets.py and
+/// common/models/consts.py).
+namespace tfscan
+
+/// `int(rule.get(name)[0])` for both ports, or neither.
+priv fn ports(rule: TVal) -> Option<(f64, f64)> {
+    let .Some(from) = get0(rule, "from_port") else { return .None }
+    let .Some(to) = get0(rule, "to_port") else { return .None }
+    let .Some(a) = as_number(from) else { return .None }
+    let .Some(b) = as_number(to) else { return .None }
+    .Some((a, b))
+}
+
+/// Whether the rule covers `port` from everywhere, with `verb` as its action.
+priv fn open_to_all(rule: TVal, port: f64, verb: str, needs_truthy: bool) -> bool {
+    let acts = attr_is(rule, "action", verb) || attr_is(rule, "rule_action", verb)
+    if !acts { return false }
+    let anywhere = attr_is(rule, "cidr_block", "0.0.0.0/0") || attr_is(rule, "ipv6_cidr_block", "::/0")
+    if !anywhere { return false }
+    if get0(rule, "protocol") is .Some(p) {
+        if text_of(p) == "-1" || (p is .Num(n) && n == -1.0) { return true }
+    }
+    let .Some(range) = ports(rule) else { return false }
+    let nonzero = range.0 != 0.0 && range.1 != 0.0
+    (nonzero || !needs_truthy) && range.0 <= port && port <= range.1
+}
+
+priv fn rule_number(rule: TVal) -> f64 {
+    if get0(rule, "rule_no") is .Some(v) {
+        return as_number(v) ?? 0.0
+    }
+    0.0
+}
+
+priv fn network_acl(c: TVal, port: f64) -> Verdict {
+    if has(c, "ingress") && truthy(member(c, "ingress") ?? TVal.Null) {
+        let rules: Vec<TVal> = []
+        for entry in each(c, "ingress") {
+            for rule in listed(entry) { rules.push(rule.clone()) }
+        }
+        // checkov sorts by rule number when the first rule has one (a stable sort).
+        if rules.len() > 0 && rule_number(rules[0]) != 0.0 {
+            let ordered: Vec<TVal> = []
+            let used: Vec<bool> = []
+            for _r in rules { used.push(false) }
+            for _round in rules {
+                let best = rules.len()
+                for i in 0u64..rules.len() {
+                    if used[i] { continue }
+                    if best == rules.len() || rule_number(rules[i]) < rule_number(rules[best]) { best = i }
+                }
+                used[best] = true
+                ordered.push(rules[best].clone())
+            }
+            rules = ordered
+        }
+        for rule in rules {
+            if !(rule is .Obj(_)) { return .Skip }
+            if open_to_all(rule, port, "allow", true) { return .Fail }
+            if open_to_all(rule, port, "deny", true) { return .Pass }
+        }
+        return .Pass
+    }
+    if set_and_true(c, "network_acl_id") {
+        if !set_and_true(c, "egress") && open_to_all(c, port, "allow", true) { return .Fail }
+        return .Pass
+    }
+    .Skip
+}
+
+priv fn unrestricted_rule(c: TVal) -> Verdict {
+    if set_and_true(c, "egress") { return .Skip }
+    pass_if(set_and_true(c, "from_port"))
+}
+
+priv fn public_acl_grant(c: TVal) -> Verdict {
+    for policy in each(c, "access_control_policy") {
+        for grant in each(policy, "grant") {
+            let .Some(permission) = member(grant, "permission") else { continue }
+            if !equals(permission, "FULL_CONTROL") && !equals(permission, "READ_ACP") { continue }
+            for grantee in each(grant, "grantee") {
+                if attr_is(grantee, "uri", "http://acs.amazonaws.com/groups/global/AllUsers") { return .Fail }
+            }
+        }
+    }
+    .Pass
+}
+
+priv fn environment_key(c: TVal) -> Verdict {
+    if has(c, "environment") {
+        if !has(c, "kms_key_arn") || attr_is(c, "kms_key_arn", "") { return .Fail }
+        return .Pass
+    }
+    if has(c, "kms_key_arn") { return .Fail }
+    .Skip
+}
+
+priv fn upper_or_digit(b: u8) -> bool { (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') }
+
+priv fn key_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || upper_or_digit(b) || b == '/' || b == '+' || b == '='
+}
+
+priv fn decimal(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// How many bytes from `at` on satisfy `wanted`.
+priv fn run_of(s: str, at: u64, wanted: (u8) -> bool) -> u64 {
+    let i = at
+    while i < s.len() && wanted(s.byte(i)) { i += 1 }
+    i - at
+}
+
+priv fn starts_at(s: str, at: u64, word: str) -> bool {
+    if at + word.len() > s.len() { return false }
+    for i in 0u64..word.len() {
+        if s.byte(at + i) != word.byte(i) { return false }
+    }
+    true
+}
+
+/// The position after an optional quote.
+priv fn quote(s: str, at: u64) -> u64 {
+    if at < s.len() && (s.byte(at) == '"' || s.byte(at) == '\'') { at + 1 } else { at }
+}
+
+priv fn blank(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && (s.byte(i) == ' ' || (s.byte(i) >= 9 && s.byte(i) <= 13)) { i += 1 }
+    i
+}
+
+/// `quote? \s* (:|=>|=) \s* quote?`: where the value starts.
+priv fn assignment(s: str, at: u64) -> Option<u64> {
+    let i = blank(s, quote(s, at))
+    if starts_at(s, i, "=>") {
+        i += 2
+    } else if starts_at(s, i, ":") || starts_at(s, i, "=") {
+        i += 1
+    } else {
+        return .None
+    }
+    .Some(quote(s, blank(s, i)))
+}
+
+/// checkov's `aws` secret patterns.
+priv fn aws_secret(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        // Exactly forty key characters between others.
+        if key_byte(s.byte(i)) && (i == 0 || !key_byte(s.byte(i - 1))) && run_of(s, i, key_byte) == 40 { return true }
+        for prefix in ["AKIA", "AGPA", "AIDA", "AROA", "AIPA", "ANPA", "ANVA", "ASIA"] {
+            if starts_at(s, i, prefix) && run_of(s, i + 4, upper_or_digit) >= 16 { return true }
+        }
+        if starts_at(s, i, "A3T") && i + 3 < s.len() && upper_or_digit(s.byte(i + 3))
+            && run_of(s, i + 4, upper_or_digit) >= 16 {
+            return true
+        }
+        for word in ["KEY", "key", "Key"] {
+            if starts_at(s, i, word) {
+                if assignment(s, i + 3) is .Some(v) {
+                    if run_of(s, v, key_byte) >= 40 { return true }
+                }
+            }
+        }
+        for word in ["ACCOUNT", "account", "Account"] {
+            if starts_at(s, i, word) {
+                let at = i + word.len()
+                if starts_at(s, at, "_") { at += 1 }
+                for id in ["ID", "id", "Id"] {
+                    if starts_at(s, at, id) {
+                        at += 2
+                        break
+                    }
+                }
+                if assignment(s, at) is .Some(v) {
+                    if account_number(s, v) { return true }
+                }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// `[0-9]{4}\-?[0-9]{4}\-?[0-9]{4}`.
+priv fn account_number(s: str, at: u64) -> bool {
+    let i = at
+    for group in 0u64..3u64 {
+        if group > 0 && starts_at(s, i, "-") { i += 1 }
+        if run_of(s, i, decimal) < 4 { return false }
+        i += 4
+    }
+    true
+}
+
+/// An MD5 or SHA-1 digest is not reported.
+priv fn digest(s: str) -> bool {
+    if s.len() != 32 && s.len() != 40 { return false }
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if !(decimal(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) { return false }
+    }
+    true
+}
+
+priv fn private_key_header(s: str) -> bool {
+    for kind in ["RSA", "EC", "DSA", "GPP"] {
+        let header: str = "-----BEGIN ${kind} PRIVATE KEY-----"
+        if s == header || s == "${header}\n" { return true }
+    }
+    false
+}
+
+priv fn lambda_secrets(c: TVal) -> Verdict {
+    let .Some(environment) = first_object(c, "environment") else { return .Pass }
+    let .Some(variables) = member(environment, "variables") else { return .Pass }
+    let .Obj(m) = variables else { return .Pass }
+    let values = m.values_view()
+    for i in 0u64..values.len() {
+        for value in listed(values[i]) {
+            let .Some(s) = text_value(value) else { continue }
+            if !digest(s) && (aws_secret(s) || private_key_header(s)) { return .Fail }
+        }
+    }
+    .Pass
+}
+
+priv fn user_data_secrets(c: TVal) -> Verdict {
+    let .Some(data) = get0(c, "user_data") else { return .Pass }
+    let .Some(s) = text_value(data) else { return .Pass }
+    pass_if(digest(s) || !aws_secret(s))
+}
+
+/// The hard-coded credentials of a provider block (`re.match`: at the start of the value).
+priv fn provider_secrets(c: TVal) -> Verdict {
+    if get0(c, "access_key") is .Some(v) {
+        if text_value(v) is .Some(s) {
+            if run_of(s, 0, upper_or_digit) == 20 { return .Fail }
+        }
+    }
+    if get0(c, "secret_key") is .Some(v) {
+        if text_value(v) is .Some(s) {
+            if run_of(s, 0, key_byte) == 40 { return .Fail }
+        }
+    }
+    .Pass
+}
+
+priv fn admin_managed_policy(c: TVal) -> Verdict {
+    if get0(c, "name") is .Some(v) {
+        if equals(v, "AdministratorAccess") { return .Fail }
+    }
+    if get0(c, "arn") is .Some(v) {
+        if equals(v, "arn:aws:iam::aws:policy/AdministratorAccess") { return .Fail }
+    }
+    .Pass
+}
+
+priv fn public_actions(c: TVal) -> Verdict {
+    for statement in each(c, "statement") {
+        if !(statement is .Obj(_)) || set_and_true(statement, "condition") { continue }
+        if attr_is(statement, "effect", "Deny") { continue }
+        for principal in each(statement, "principals") {
+            if !(principal is .Obj(_)) { continue }
+            if !attr_is(principal, "type", "AWS") { continue }
+            let .Some(who) = member(principal, "identifiers") else { continue }
+            if who is .List(_) && py_in(who, "*") { return .Fail }
+        }
+    }
+    .Pass
+}
+
+priv const SUBJECT: str = "token\\.actions\\.githubusercontent\\.com(/[a-zA-Z0-9_-]+)?:sub$"
+
+/// Whether a `:sub` claim value is narrow enough (common/util/oidc_utils.py).
+priv fn safe_claim(value: str) -> bool {
+    if value == "*" { return false }
+    let claims: Vec<str> = []
+    for part in value.split(":") { claims.push(part.clone()) }
+    if claims.len() == 1 || claims[1] == "*" { return false }
+    for abusable in ["workflow", "environment", "ref", "context", "head_ref", "base_ref"] {
+        if claims[0].starts_with(abusable) { return false }
+    }
+    if claims[0] == "repo"
+        && !regex_match("(\\$\\{)?[a-zA-Z0-9_-]+(\\.[a-zA-Z0-9_-]+)*(\\})?/[^/]+", claims[1]) {
+        return false
+    }
+    true
+}
+
+priv fn github_principal(identifier: TVal) -> bool {
+    if text_value(identifier) is .Some(s) {
+        return s.contains("oidc-provider/token.actions.githubusercontent.com")
+    }
+    false
+}
+
+/// The data source form: only the first statement is judged unless it passes through.
+priv fn github_document(c: TVal) -> Verdict {
+    for statement in each(c, "statement") {
+        let federated = false
+        if statement is .Obj(_) {
+            for principal in each(statement, "principals") {
+                if !has(principal, "type") && !has(principal, "identifiers") { continue }
+                let .Some(kind) = member(principal, "type") else { return .Skip }
+                let .Some(identifiers) = member(principal, "identifiers") else { return .Skip }
+                if !equals(kind, "Federated") { continue }
+                for identifier in listed(identifiers) {
+                    if github_principal(identifier) { federated = true }
+                }
+            }
+        }
+        if !federated { return .Pass }
+        if !set_and_true(statement, "condition") { return .Fail }
+        let subject = false
+        for condition in each(statement, "condition") {
+            let .Some(variable) = member(condition, "variable") else { continue }
+            if text_value(variable) is .Some(name) {
+                if regex_match(SUBJECT, name) { subject = true }
+            }
+            if !subject { continue }
+            let .Some(values) = member(condition, "values") else { continue }
+            for value in listed(values) {
+                if text_value(value) is .Some(s) { return pass_if(safe_claim(s)) }
+            }
+        }
+        return .Fail
+    }
+    .Pass
+}
+
+/// The same judgement for the JSON trust policy of a role.
+priv fn github_role(c: TVal) -> Verdict {
+    if !set_and_true(c, "assume_role_policy") { return .Pass }
+    let fns: Map<str, hcl.Func> = Map.new<str, hcl.Func>()
+    let .Some(raw) = get0(c, "assume_role_policy") else { return .Pass }
+    let .Some(policy) = policy_of(raw, fns) else { return .Pass }
+    let .Some(statements) = member(policy, "Statement") else { return .Pass }
+    for statement in listed(statements) {
+        if !(statement is .Obj(_)) { continue }
+        let federated = false
+        if member(statement, "Principal") is .Some(principal) {
+            if member(principal, "Federated") is .Some(who) {
+                for identifier in listed(who) {
+                    if github_principal(identifier) { federated = true }
+                }
+            }
+        }
+        if !federated { return .Pass }
+        let .Some(condition) = member(statement, "Condition") else { return .Fail }
+        let .Obj(operators) = condition else { return .Fail }
+        let tests = operators.values_view()
+        for i in 0u64..tests.len() {
+            let .Obj(variables) = tests[i] else { continue }
+            let names = variables.keys_view()
+            let values = variables.values_view()
+            for j in 0u64..names.len() {
+                if !regex_match(SUBJECT, names[j]) { continue }
+                for value in listed(values[j]) {
+                    if text_value(value) is .Some(s) { return pass_if(safe_claim(s)) }
+                }
+            }
+        }
+        return .Fail
+    }
+    .Pass
+}
+
+priv fn owned_ami(c: TVal) -> Verdict {
+    if has(c, "owners") { return .Pass }
+    for filter in each(c, "filter") {
+        if !(filter is .Obj(_)) || !attr_is(filter, "name", "name") { continue }
+        let .Some(values) = member(filter, "values") else { return .Skip }
+        for value in listed(values) {
+            if py_in(value, "*") || py_in(value, "?") { return .Fail }
+        }
+    }
+    .Pass
+}
+
+/// A Transfer Family security policy is current for 24 months after the year and month in its
+/// name; `now` counts months since year 0. checkov judges against today, and so does this.
+pub fn transfer_policy_age(c: TVal, now: i64) -> Verdict {
+    let .Some(name) = get0(c, "security_policy_name") else { return .Fail }
+    if !truthy(name) { return .Fail }
+    let .Some(s) = text_value(name) else { return .Skip }
+    let parts: Vec<str> = []
+    for part in s.split("-") { parts.push(part.clone()) }
+    for i in 1u64..parts.len() {
+        let .Some(year) = parse_int(parts[i - 1]) else { continue }
+        let .Some(month) = parse_int(parts[i]) else { continue }
+        if year < 1 || year > 9999 || month < 1 || month > 12 { continue }
+        return pass_if(now - (year * 12 + month) < 24)
+    }
+    // No date in the name raises in checkov.
+    .Skip
+}
+
+pub fn run_misc(id: str, c: TVal) -> Option<Verdict> {
+    let out: Verdict = match id {
+        "CKV_AWS_41" => provider_secrets(c),
+        "CKV_AWS_45" => lambda_secrets(c),
+        "CKV_AWS_46" => user_data_secrets(c),
+        "CKV_AWS_173" => environment_key(c),
+        "CKV_AWS_229" => network_acl(c, 21.0),
+        "CKV_AWS_230" => network_acl(c, 20.0),
+        "CKV_AWS_231" => network_acl(c, 3389.0),
+        "CKV_AWS_232" => network_acl(c, 22.0),
+        "CKV_AWS_275" => admin_managed_policy(c),
+        "CKV_AWS_283" => public_actions(c),
+        "CKV_AWS_352" => unrestricted_rule(c),
+        "CKV_AWS_358" => github_document(c),
+        "CKV_AWS_375" => public_acl_grant(c),
+        "CKV_AWS_386" => owned_ami(c),
+        "CKV_AWS_393" => github_role(c),
+        _ => return .None,
+    }
+    .Some(out)
+}

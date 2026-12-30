@@ -668,6 +668,27 @@ pub fn instantiate(
                     skips_within(p.files[id].skips, b.span.start.line, b.span.end.line, mut below)
                     let here = (id, b.span.start.line, b.span.end.line)
                     let _ = call_module(p, dir, b, ctx, prefix, depth, true, below, .Some(here), mut out, fns)
+                } else if emit && b.block_type == "provider" {
+                    // checkov names a provider block by its alias.
+                    let name = label(b, 0)
+                    let alias = match attr_value(b.body, "alias", ctx, fns) {
+                        .Some(v) => text_of(v),
+                        .None => "default",
+                    }
+                    let own: Vec<SkipComment> = []
+                    skips_within(p.files[id].skips, b.span.start.line, b.span.end.line, mut own)
+                    out.push(Res {
+                        kind: "provider",
+                        rtype: name.clone(),
+                        address: "${prefix}${name}.${alias}",
+                        file: p.files[id].rel.clone(),
+                        conf: render_data(b.body, ctx, fns),
+                        skipped: own,
+                        file_id: id,
+                        first: b.span.start.line,
+                        last: b.span.end.line,
+                        caller,
+                    })
                 } else if emit && (b.block_type == "resource" || b.block_type == "data") {
                     let rtype = label(b, 0)
                     let rname = label(b, 1)

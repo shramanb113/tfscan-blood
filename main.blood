@@ -108,7 +108,9 @@ priv fn load_target(a: Args) -> Project needs { std.sys.Fs, std.sys.Env } fails 
     load(a.dir, a.skip_paths)?
 }
 
-priv fn scan(a: Args, selected: Vec<str>) -> Scan needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+priv fn scan(a: Args, selected: Vec<str>) -> Scan needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    let today = std.time.utc(std.sys.Clock.wall())
+    let month = today.date.year.to_i64() * 12 + today.date.month.to_i64()
     let project = load_target(a)?
     let fns = hcl.std_functions()
     let called = called_dirs(project)
@@ -145,7 +147,13 @@ priv fn scan(a: Args, selected: Vec<str>) -> Scan needs { std.sys.Fs, std.sys.En
                 verdict = "SKIPPED"
                 note = reason.clone()
             } else {
-                match run_check(id, res) {
+                // The one check whose answer depends on the date.
+                let result = if id == "CKV_AWS_380" {
+                    transfer_policy_age(res.conf, month)
+                } else {
+                    run_check(id, res)
+                }
+                match result {
                     .Skip => continue,
                     .Pass => { verdict = "PASSED" },
                     .Fail => { verdict = "FAILED" },
