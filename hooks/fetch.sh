@@ -12,8 +12,8 @@ lines_flags() {
 # binary, downloaded once and checked against its SHA-256.
 tfscan_binary() (
     set -euo pipefail
-    version=v0.1.0
-    sha256=48cb2ff5de1a64009adba400cffa945674bdcd3c6a2e725503d300b6e316bde7
+    version=v0.2.0
+    sha256=46bbbee5d767895b6b2e45e162541b1ac7b4d64a854355008e7e890c0c876166
     url=https://github.com/shramanb113/tfscan-blood/releases/download/$version/tfscan-linux-x86_64.tar.gz
 
     if [ -n "${TFSCAN_BIN:-}" ]; then
