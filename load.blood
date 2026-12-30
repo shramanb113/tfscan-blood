@@ -331,6 +331,14 @@ priv fn expand(body: hcl.Body, ctx: Ctx, fns: Map<str, hcl.Func>, keep_zero: boo
             }
         }
     }
+    for item in body.items {
+        if item is .Attribute(a) {
+            if a.name == "count" && unsized_length(a.expr, ctx) {
+                out.push(Instance { suffix: "", ctx: copy_ctx(ctx) })
+                return out
+            }
+        }
+    }
     if attr_value(body, "count", ctx, fns) is .Some(count) {
         if count is .Num(n) {
             if n == 0.0 && !keep_zero { return out }
@@ -437,6 +445,9 @@ priv fn declare_variables(p: Project, ids: Vec<u64>, args: Map<str, TVal>, mut c
                 if b.block_type != "variable" { continue }
                 let name = label(b, 0)
                 order += 1
+                if args.get_cloned_str("${UNSIZED}${name}").is_some() {
+                    ctx.locals.insert("${UNSIZED}${name}", TVal.Bool(true))
+                }
                 // A module argument reaches the graph one level after a default.
                 let level = if args.get_cloned_str(name).is_some() { LEVEL } else { 0 }
                 ctx.ranks.insert("var.${name}", level + order)
@@ -542,6 +553,37 @@ priv fn needs_module(e: hcl.Expr, ctx: Ctx) -> bool {
 }
 
 /// Run one `module` block: returns the value `module.<name>` takes in the caller.
+/// Prefix of the marker entry recording a variable whose length checkov cannot take.
+priv const UNSIZED: str = "@unsized:"
+
+/// Whether checkov leaves the length of this module argument unresolved: a `concat`, an entry
+/// picked out of a local map, or a variable that was passed one of those.
+priv fn unsized_argument(e: hcl.Expr, ctx: Ctx) -> bool {
+    match e {
+        .FuncCall { name, .. } => name == "concat",
+        .Index { base, .. } => hcl.format_expr(base).starts_with("local."),
+        .AttrAccess { base, name, .. } => {
+            if base is .Var { name: root, .. } {
+                return root == "var" && ctx.locals.contains_str("${UNSIZED}${name}")
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// Whether a `count` takes the length of such a variable; checkov then does not expand it.
+priv fn unsized_length(e: hcl.Expr, ctx: Ctx) -> bool {
+    let text = hcl.format_expr(e)
+    let names = ctx.locals.keys_view()
+    for i in 0u64..names.len() {
+        let key: str = names[i].clone()
+        if !key.starts_with(UNSIZED) { continue }
+        if text.contains("length(var.${key[UNSIZED.len()..]})") { return true }
+    }
+    false
+}
+
 priv fn call_module(
     p: Project, dir: str, b: hcl.Block, ctx: Ctx, prefix: str, depth: u64, emit: bool,
     inherited: Vec<SkipComment>, caller: Option<(u64, u64, u64)>, mut out: Vec<Res>, fns: Map<str, hcl.Func>,
@@ -560,6 +602,7 @@ priv fn call_module(
                 if a.name == "source" || a.name == "version" || a.name == "count"
                     || a.name == "for_each" || a.name == "providers" || a.name == "depends_on" { continue }
                 args.insert(a.name.clone(), eval(a.expr, inst.ctx, fns))
+                if unsized_argument(a.expr, inst.ctx) { args.insert("${UNSIZED}${a.name}", TVal.Bool(true)) }
             }
         }
         let address = "${prefix}module.${name}${inst.suffix}."
