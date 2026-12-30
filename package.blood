@@ -3,4 +3,5 @@ Package {
     name: "tfscan"
     src: "."
     entry: "tfscan.main"
+    caps: [.Fs, .Env, .Stdio, .Clock]
 }
