@@ -3,7 +3,7 @@
 [![language: Blood](https://img.shields.io/badge/language-Blood-8B0000?style=for-the-badge)](https://github.com/anomalyco/blood)
 
 A checkov-compatible scanner for AWS Terraform, written in [Blood](https://github.com/anomalyco/blood).
-**About 50 times faster than checkov** on the same 231 checks ([how this was measured](#speed)).
+**About 150 times faster than checkov** on the same 375 checks ([how this was measured](#speed)).
 
 **[Read the write-up](WRITEUP.md):** how the port works, how it was checked and where it falls short.
 
@@ -18,7 +18,8 @@ curl -L https://github.com/shramanb113/tfscan-blood/releases/download/v0.1.0/tfs
 ./tfscan-linux-x86_64/tfscan -d path/to/terraform
 ```
 
-It is experimental. It covers part of checkov, so run it beside checkov, not instead of it.
+It is experimental. It covers part of checkov, so run it beside checkov, not instead of it. The released
+binary, hook and action below are v0.1.0, which has fewer checks and options than this source.
 
 ## Use it as a pre-commit hook
 
@@ -54,21 +55,22 @@ Each finding is marked as an error on its file. Add `checks: CKV_AWS_24,CKV_AWS_
 
 ## What it does
 
-- 231 AWS checks using checkov's check IDs (checkov lists 456 AWS Terraform check IDs)
+- The 375 AWS checks checkov 3.4.20 writes in Python for Terraform resources, data sources and providers
+  (`CKV_AWS_*`), under the same IDs. Its graph checks (`CKV2_AWS_*`) are not included
 - Local modules, `count`, `for_each`, `checkov:skip` comments and `.tf.json`
 - `--watch`: re-scans when a file changes and prints what is new or fixed
 
 ## Speed
 
-Same 231 checks on 861 `.tf` files (five `terraform-aws-modules` repositories and `terragoat`),
+Same 375 checks on 861 `.tf` files (five `terraform-aws-modules` repositories and `terragoat`),
 one tool at a time, WSL2 Ubuntu:
 
 | Tool | Time |
 |---|---|
-| tfscan (three runs) | 7.7 to 8.3 s |
-| checkov 3.4.20 (one run) | 428 s |
+| tfscan (three runs) | 3.1 to 3.5 s |
+| checkov 3.4.20 (one run) | 533 s |
 
-About 50 times faster on this set. These files were used while developing the scanner, so the
+About 150 times faster on this set, using about 150 MB of memory to checkov's 1 GB. These files were used while developing the scanner, so the
 timing set is not the same as the set used for the match numbers below.
 
 ## Build and run
@@ -110,7 +112,9 @@ Compared with checkov 3.4.20 on eight `terraform-aws-modules` repositories that 
 
 | checkov findings | matched | missed | extra in tfscan |
 |---|---|---|---|
-| 752 | 733 (97%) | 19 | 73 |
+| 1360 | 1339 (98%) | 21 | 198 |
+
+That is 198 results, mostly passes, that tfscan reports and checkov does not (13% of tfscan's 1537).
 
 Many of the checks never meet a matching resource in real projects we tried, and are tested only on small fixtures.
 `tests/run.sh ./tfscan` checks the fixtures under `tests/` against the results checkov gives for them.
@@ -125,7 +129,7 @@ python3 compare.py -d path/to/terraform --checkov "$(command -v checkov)" --tfsc
 ## Not supported
 
 - checkov's variable renderer and graph engine (the main source of mismatches)
-- Graph checks (`CKV2_*`), IAM checks that need checkov's action database, custom policies
+- Graph checks (`CKV2_*`) and custom policies
 - Remote and registry modules
 - Providers other than AWS
 
