@@ -141,7 +141,7 @@ priv fn with_bind(ctx: Ctx, name: str, move value: TVal) -> Ctx {
         locals: ctx.locals.clone(),
         modules: ctx.modules.clone(),
         binds: ctx.binds.clone(),
-        called: ctx.called,
+        ranks: ctx.ranks.clone(),
     }
     next.binds.insert(name.clone(), value)
     next
@@ -257,7 +257,7 @@ priv fn copy_ctx(ctx: Ctx) -> Ctx {
         locals: ctx.locals.clone(),
         modules: ctx.modules.clone(),
         binds: ctx.binds.clone(),
-        called: ctx.called,
+        ranks: ctx.ranks.clone(),
     }
 }
 
@@ -372,11 +372,16 @@ pub fn called_dirs(p: Project) -> Map<str, bool> {
 
 priv fn declare_variables(p: Project, ids: Vec<u64>, args: Map<str, TVal>, mut ctx: Ctx, fns: Map<str, hcl.Func>) {
     let empty = Ctx.new()
+    let order: u64 = 0
     for id in ids {
         for item in p.files[id].body.items {
             if item is .Block(b) {
                 if b.block_type != "variable" { continue }
                 let name = label(b, 0)
+                order += 1
+                // A module argument reaches the graph one level after a default.
+                let level = if args.get_cloned_str(name).is_some() { LEVEL } else { 0 }
+                ctx.ranks.insert("var.${name}", level + order)
                 if args.get_cloned_str(name) is .Some(given) {
                     ctx.vars.insert(name, given)
                 } else if attr_value(b.body, "default", empty, fns) is .Some(v) {
@@ -415,6 +420,7 @@ priv fn resolve_locals(p: Project, ids: Vec<u64>, mut ctx: Ctx, fns: Map<str, hc
                                 eval(a.expr, ctx, fns)
                             }
                             ctx.locals.insert(a.name.clone(), v)
+                            ctx.ranks.insert("local.${a.name}", local_rank(a.expr, ctx))
                             if needs_module(a.expr, ctx) {
                                 ctx.locals.insert("${MODULE_LOCAL}${a.name}", TVal.Bool(true))
                             }
@@ -424,6 +430,23 @@ priv fn resolve_locals(p: Project, ids: Vec<u64>, mut ctx: Ctx, fns: Map<str, hc
             }
         }
     }
+}
+
+/// One graph level in `Ctx.ranks`.
+priv const LEVEL: u64 = 4294967296
+
+/// A local renders one level after the deepest local it names.
+priv fn local_rank(e: hcl.Expr, ctx: Ctx) -> u64 {
+    let text = hcl.format_expr(e)
+    let deepest: u64 = 0
+    let names = ctx.ranks.keys_view()
+    for i in 0u64..names.len() {
+        let key: str = names[i].clone()
+        if !key.starts_with("local.") || !text.contains(key) { continue }
+        let level = (ctx.ranks.get_cloned(key) ?? 0) / LEVEL
+        if level > deepest { deepest = level }
+    }
+    (deepest + 1) * LEVEL
 }
 
 /// Prefix of the marker entry recording that a local depends on a module output.
@@ -538,7 +561,6 @@ pub fn instantiate(
 ) -> Map<str, TVal> {
     let ids: Vec<u64> = p.dirs.get_cloned(dir) ?? []
     let ctx = Ctx.new()
-    ctx.called = depth > 0
     declare_variables(p, ids, args, mut ctx, fns)
     if depth == 0 { apply_tfvars(p, dir, mut ctx, fns) }
     resolve_locals(p, ids, mut ctx, fns)

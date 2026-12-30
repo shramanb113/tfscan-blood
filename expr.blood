@@ -7,8 +7,9 @@ pub struct Ctx {
     pub locals: Map<str, TVal>,
     pub modules: Map<str, TVal>,
     pub binds: Map<str, TVal>,
-    /// Whether this is inside a called module.
-    pub called: bool,
+    /// The order in which checkov substitutes `var.x` and `local.y` into an expression: lowest
+    /// first. The high half is the graph level (0 for a variable default).
+    pub ranks: Map<str, u64>,
 }
 
 pub fn Ctx.new() -> Ctx {
@@ -17,7 +18,7 @@ pub fn Ctx.new() -> Ctx {
         locals: Map.new<str, TVal>(),
         modules: Map.new<str, TVal>(),
         binds: Map.new<str, TVal>(),
-        called: false,
+        ranks: Map.new<str, u64>(),
     }
 }
 
@@ -27,7 +28,7 @@ priv fn bound(ctx: Ctx, name: str, move value: TVal) -> Ctx {
         locals: ctx.locals.clone(),
         modules: ctx.modules.clone(),
         binds: ctx.binds.clone(),
-        called: ctx.called,
+        ranks: ctx.ranks.clone(),
     }
     next.binds.insert(name.clone(), value)
     next
@@ -76,32 +77,19 @@ pub fn eval(e: hcl.Expr, ctx: Ctx, fns: Map<str, hcl.Func>) -> TVal {
         .Binary { op, left, right, .. } => {
             // The same expression stored in a local or argument stays unresolved.
             if is_and_comparison(e) { return unknown(e) }
+            if op is .And | .Or {
+                if is_logical_chain(e) { return logical(e, ctx, fns) ?? unknown(e) }
+            }
             let a = eval(left, ctx, fns)
             let b = eval(right, ctx, fns)
-            // checkov renders references as strings before applying `&&`/`||` with Python's
-            // `and`/`or`, and the string "False" is truthy: `&&` yields the right operand and
-            // `||` the left one whenever the left operand is a plain reference.
-            // Inside a called module, two true references joined by `&&` stay unresolved.
-            if op is .And && ctx.called && is_ref_to(left, "var") && is_ref_to(right, "var")
-                && a is .Bool(true) && b is .Bool(true)
-            {
-                return unknown(e)
-            }
-            if (op is .And | .Or) && is_reference(left) && a is .Bool(_) && b is .Bool(_) {
-                return if op is .And { b } else { a }
-            }
-            // A conjunction left unresolved above is still truthy text to the next `&&`.
-            if op is .And && is_reference(left) && a is .Unknown(text) && text.contains("&&") && b is .Bool(_) {
-                return b
-            }
             binary(op, a, b) ?? unknown(e)
         },
         .Conditional { cond, then_expr, else_expr, .. } => {
             // checkov splits a condition's text at the first operator, which leaves
             // `x && a > b ? ...` truthy whatever the operands are.
             if is_and_comparison(cond) { return eval(then_expr, ctx, fns) }
-            // checkov substitutes references into an `&&` chain as text; the branch taken is
-            // then decided by the first plain operand (see `chain_cond`).
+            // checkov substitutes references into an `&&`/`||` chain as text, one at a time,
+            // and the first substitution decides the branch (see `chain_cond`).
             let c = chain_cond(cond, ctx, fns) ?? eval(cond, ctx, fns)
             match c {
                 .Bool(x) => if x { eval(then_expr, ctx, fns) } else { eval(else_expr, ctx, fns) },
@@ -212,43 +200,97 @@ priv fn is_and_comparison(e: hcl.Expr) -> bool {
     false
 }
 
-priv fn is_ref_to(e: hcl.Expr, root: str) -> bool {
-    if e is .AttrAccess { base, .. } {
-        if base is .Var { name, .. } { return name == root }
-    }
-    false
-}
-
-priv fn collect_and(e: hcl.Expr, mut out: Vec<hcl.Expr>) {
+/// The operands of a chain of one logical operator, left to right.
+priv fn collect_chain(e: hcl.Expr, and_chain: bool, mut out: Vec<hcl.Expr>) {
     if e is .Binary { op, left, right, .. } {
-        if op is .And {
-            collect_and(left, mut out)
-            collect_and(right, mut out)
+        let same = if and_chain { op is .And } else { op is .Or }
+        if same {
+            collect_chain(left, and_chain, mut out)
+            collect_chain(right, and_chain, mut out)
             return
         }
     }
     out.push(e.clone())
 }
 
-/// The value checkov reaches for a condition written directly as an `&&` chain: a trailing
-/// literal `true` leaves it truthy; otherwise leading `local.` operands drop out and the first
-/// remaining operand decides. `.None` when the condition is not such a chain.
+priv fn ref_name(e: hcl.Expr) -> Option<str> {
+    if e is .AttrAccess { base, name, .. } {
+        if base is .Var { name: root, .. } {
+            if root == "var" || root == "local" { return .Some("${root}.${name}") }
+        }
+    }
+    .None
+}
+
+/// Whether every operand of an `&&`/`||` expression is a variable, a local, a literal or a
+/// comparison, which is where checkov's text substitution is modelled.
+priv fn is_logical_chain(e: hcl.Expr) -> bool {
+    match e {
+        .Binary { op, left, right, .. } => {
+            if op is .And | .Or { return is_logical_chain(left) && is_logical_chain(right) }
+            op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge
+        },
+        .Bool { .. } => true,
+        _ => ref_name(e).is_some(),
+    }
+}
+
+/// The position among `ops` of the reference checkov substitutes first: the lowest ranked one
+/// with a known boolean value.
+priv fn first_substituted(ops: Vec<hcl.Expr>, ctx: Ctx, fns: Map<str, hcl.Func>) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_rank: u64 = 0
+    for i in 0u64..ops.len() {
+        let .Some(name) = ref_name(ops[i]) else { continue }
+        if !(eval(ops[i], ctx, fns) is .Bool(_)) { continue }
+        let rank = ctx.ranks.get_cloned(name) ?? 0
+        if best.is_none() || rank < best_rank {
+            best = .Some(i)
+            best_rank = rank
+        }
+    }
+    best
+}
+
+/// checkov's value for an `&&`/`||` expression outside a condition. Substituting the last
+/// operand of an `&&` chain first leaves its value; of an `||` chain, leaves the text of the
+/// others, which then render in turn. Every other order ends unresolved.
+/// (checkov 3.4.20 evaluate_terraform.py, `replace_string_value` and `evaluate_compare`.)
+priv fn logical(e: hcl.Expr, ctx: Ctx, fns: Map<str, hcl.Func>) -> Option<TVal> {
+    let .Binary { op, left, right, .. } = e else { return .None }
+    let and_chain = op is .And
+    let ops: Vec<hcl.Expr> = []
+    collect_chain(e, and_chain, mut ops)
+    for x in ops {
+        if ref_name(x).is_none() { return .None }
+    }
+    let .Some(i) = first_substituted(ops, ctx, fns) else { return .None }
+    if i + 1 != ops.len() { return .None }
+    if and_chain { return .Some(eval(right, ctx, fns)) }
+    let rest = eval(left, ctx, fns)
+    if rest is .Bool(_) { return .Some(rest) }
+    .None
+}
+
+/// The value checkov reaches for a condition written directly as an `&&`/`||` expression: the
+/// operand substituted first decides it. A trailing literal `true` keeps an `&&` truthy.
+/// `.None` when the condition is not such a chain.
 priv fn chain_cond(e: hcl.Expr, ctx: Ctx, fns: Map<str, hcl.Func>) -> Option<TVal> {
-    if e is .Binary { op, right, .. } {
-        if !(op is .And) { return .None }
+    let .Binary { op, left, right, .. } = e else { return .None }
+    if !(op is .And | .Or) { return .None }
+    let and_chain = op is .And
+    if and_chain {
         if right is .Bool { value, .. } {
             if value { return .Some(TVal.Bool(true)) }
         }
-    } else {
-        return .None
     }
     let ops: Vec<hcl.Expr> = []
-    collect_and(e, mut ops)
-    let i = 0u64
-    while i + 1 < ops.len() && is_ref_to(ops[i], "local") { i = i + 1 }
-    if !is_ref_to(ops[i], "var") && !is_ref_to(ops[i], "local") { return .None }
-    let v = eval(ops[i], ctx, fns)
-    if v is .Bool(_) { return .Some(v) }
+    collect_chain(e, and_chain, mut ops)
+    let .Some(i) = first_substituted(ops, ctx, fns) else { return .None }
+    if and_chain { return .Some(eval(ops[i], ctx, fns)) }
+    if i + 1 != ops.len() { return .Some(TVal.Bool(true)) }
+    let rest = eval(left, ctx, fns)
+    if rest is .Bool(_) { return .Some(rest) }
     .None
 }
 
@@ -278,14 +320,6 @@ priv fn has_comparison(e: hcl.Expr) -> bool {
     if is_comparison(e) { return true }
     if e is .Binary { left, right, .. } { return has_comparison(left) || has_comparison(right) }
     false
-}
-
-priv fn is_reference(e: hcl.Expr) -> bool {
-    match e {
-        .AttrAccess { .. } => true,
-        .Var { .. } => true,
-        _ => false,
-    }
 }
 
 /// The `(key, value)` pairs a `for` or `for_each` would visit, or `.None` when unresolved.
