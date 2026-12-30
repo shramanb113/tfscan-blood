@@ -91,9 +91,10 @@ Compared with checkov 3.4.20 on eight `terraform-aws-modules` repositories that 
 
 | checkov findings | matched | missed | extra in tfscan |
 |---|---|---|---|
-| 752 | 708 (94%) | 44 | 85 |
+| 752 | 733 (97%) | 19 | 73 |
 
 Many of the checks never meet a matching resource in real projects we tried, and are tested only on small fixtures.
+`tests/run.sh ./tfscan` checks the fixtures under `tests/` against the results checkov gives for them.
 
 Check it on your own code:
 
