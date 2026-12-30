@@ -27,6 +27,7 @@ pub fn check_ids() -> Vec<str> {
     for id in sg_ids() { ids.push(id.clone()) }
     for id in custom_ids() { ids.push(id.clone()) }
     for id in table_ids() { ids.push(id.clone()) }
+    for id in port_ids() { ids.push(id.clone()) }
     ids
 }
 
@@ -34,6 +35,8 @@ pub fn check_ids() -> Vec<str> {
 pub fn applies(id: str, res: Res) -> bool {
     let t: str = res.rtype.clone()
     if custom_applies(id, res.kind, t) { return true }
+    let ported = port_types(id)
+    if ported.len() > 0 { return ported.contains(block_key(res)) }
     if res.kind == "data" { return id == "CKV_AWS_394" && t == "aws_availability_zones" }
     if table_rule(id) is .Some(rule) { return rule.types.contains(t) }
     if sg_applies(id, t) { return true }
@@ -60,6 +63,11 @@ pub fn applies(id: str, res: Res) -> bool {
         _ => [],
     }
     types.contains(t)
+}
+
+/// How `port_types` names the kind of block `res` is.
+pub fn block_key(res: Res) -> str {
+    if res.kind == "resource" { res.rtype.clone() } else { "${res.kind}:${res.rtype}" }
 }
 
 priv fn verdict(ok: bool) -> Verdict { if ok { .Pass } else { .Fail } }
@@ -303,6 +311,10 @@ pub fn run_check(id: str, res: Res) -> Verdict {
     let t: str = res.rtype.clone()
     let c = res.conf.clone()
     if custom_applies(id, res.kind, res.rtype) { return run_custom(id, res.rtype, res.conf) }
+    let ported = port_types(id)
+    if ported.len() > 0 {
+        return if ported.contains(block_key(res)) { run_port(id, res.rtype, res.conf) } else { .Skip }
+    }
     if res.kind == "data" {
         if id == "CKV_AWS_394" && t == "aws_availability_zones" {
             for f in blocks(c, "filter") {

@@ -1,0 +1,200 @@
+/// Checks built on checkov's `BaseResourceValueCheck` and `BaseResourceNegativeValueCheck`, and
+/// those that only look at one or two attributes (Apache-2.0, see NOTICE).
+namespace tfscan
+
+/// The base class on one attribute path, expecting one of `values` (negative: forbidding them).
+priv fn based(c: TVal, path: str, negative: bool, values: Vec<TVal>, any_value: bool, absent: Verdict) -> Verdict {
+    let types: Vec<str> = []
+    run_rule(Rule { types, path: path.clone(), negative, values: values.clone(), any_value, absent }, c)
+}
+
+priv fn expects_true(c: TVal, path: str, absent: Verdict) -> Verdict {
+    let values: Vec<TVal> = []
+    values.push(TVal.Bool(true))
+    based(c, path, false, values, false, absent)
+}
+
+priv fn expects_text(c: TVal, path: str, wanted: Vec<str>) -> Verdict {
+    let values: Vec<TVal> = []
+    for w in wanted { values.push(TVal.Str(w.clone())) }
+    based(c, path, false, values, false, .Fail)
+}
+
+priv fn expects_anything(c: TVal, path: str) -> Verdict {
+    let values: Vec<TVal> = []
+    based(c, path, false, values, true, .Fail)
+}
+
+priv fn forbids(c: TVal, path: str, value: TVal, absent: Verdict) -> Verdict {
+    let values: Vec<TVal> = []
+    values.push(value.clone())
+    based(c, path, true, values, false, absent)
+}
+
+priv fn dependent_value(v: TVal) -> bool {
+    if v is .Unknown(s) {
+        return s.starts_with("var.") || s.starts_with("local.") || s.starts_with("module.")
+            || s.starts_with("data.") || s.starts_with("aws_") || s.contains("$")
+    }
+    false
+}
+
+/// The password policy checks: `force_int` the attribute, then test the number.
+priv fn password(id: str, c: TVal) -> Verdict {
+    let key = if id == "CKV_AWS_9" {
+        "max_password_age"
+    } else if id == "CKV_AWS_10" {
+        "minimum_password_length"
+    } else {
+        "password_reuse_prevention"
+    }
+    let .Some(v) = get0(c, key) else { return .Fail }
+    if dependent_value(v) { return .Skip }
+    let n = as_number(v)
+    if id == "CKV_AWS_9" {
+        let ok = if n is .Some(x) { x > 0.0 && x <= 90.0 } else { false }
+        return pass_if(ok)
+    }
+    let floor = if id == "CKV_AWS_10" { 14.0 } else { 24.0 }
+    let weak = if n is .Some(x) { x != 0.0 && x < floor } else { false }
+    pass_if(!weak)
+}
+
+/// `conf.get("backup_retention_period", [1])[0] >= 7`; anything but a number raises in checkov.
+priv fn retained_a_week(c: TVal) -> Verdict {
+    let .Some(v) = get0(c, "backup_retention_period") else { return .Fail }
+    if v is .Str(_) { return .Skip }
+    let .Some(n) = as_number(v) else { return .Skip }
+    pass_if(n >= 7.0)
+}
+
+priv fn user_policy(t: str, c: TVal) -> Verdict {
+    let key = if t == "aws_iam_policy_attachment" { "users" } else { "user" }
+    let values: Vec<TVal> = []
+    based(c, key, true, values, true, .Pass)
+}
+
+priv fn tls_version(c: TVal) -> Verdict {
+    if !is_block(c, "viewer_certificate") { return .Fail }
+    let .Some(cert) = block(c, "viewer_certificate") else { return .Fail }
+    if member(cert, "cloudfront_default_certificate") is .Some(v) {
+        let on = if v is .Str(s) { s == "true" || s == "True" } else { is_true(v) && v is .Bool(_) }
+        if on { return .Fail }
+    }
+    let .Some(version) = member(cert, "minimum_protocol_version") else { return .Fail }
+    let .Some(s) = text_value(first(version)) else { return .Fail }
+    // ^TLSv1\.(?:2|3)_\d{4}$
+    if s.len() != 12 || !(s.starts_with("TLSv1.2_") || s.starts_with("TLSv1.3_")) { return .Fail }
+    for i in 8u64..12u64 {
+        if s.byte(i) < '0' || s.byte(i) > '9' { return .Fail }
+    }
+    .Pass
+}
+
+priv fn cache_encrypted(c: TVal) -> Verdict {
+    let settings = blocks(c, "settings")
+    if settings.len() > 1 { return .Skip }
+    let one: TVal = if settings.len() == 1 { settings[0].clone() } else { get0(c, "settings") ?? empty_obj() }
+    if !truthy(member(one, "caching_enabled") ?? TVal.Bool(false)) { return .Pass }
+    pass_if(truthy(member(one, "cache_data_encrypted") ?? TVal.Bool(false)))
+}
+
+priv fn secure_parameter(c: TVal) -> Verdict {
+    let .Some(kind) = get0(c, "type") else { return .Skip }
+    if !equals(kind, "SecureString") { return .Pass }
+    expects_anything(c, "key_id")
+}
+
+priv fn insights_key(c: TVal) -> Verdict {
+    if !set_and_true(c, "performance_insights_enabled") { return .Pass }
+    pass_if(has(c, "performance_insights_kms_key_id"))
+}
+
+pub fn run_values(id: str, t: str, c: TVal) -> Option<Verdict> {
+    let out: Verdict = match id {
+        "CKV_AWS_7" => {
+            let spec = member(c, "customer_master_key_spec")
+            let symmetric = match spec {
+                .None => true,
+                .Some(v) => equals(v, "SYMMETRIC_DEFAULT") || equals(v, "HMAC") || !truthy(v),
+            }
+            if symmetric { expects_true(c, "enable_key_rotation", .Fail) } else { .Skip }
+        },
+        "CKV_AWS_9" | "CKV_AWS_10" | "CKV_AWS_13" => password(id, c),
+        "CKV_AWS_28" => {
+            let values: Vec<TVal> = []
+            values.push(TVal.Bool(true))
+            values.push(TVal.Str("true"))
+            based(c, "point_in_time_recovery/[0]/enabled", false, values, false, .Fail)
+        },
+        "CKV_AWS_40" => user_policy(t, c),
+        "CKV_AWS_50" => expects_text(c, "tracing_config/[0]/mode", ["PassThrough", "Active"]),
+        "CKV_AWS_91" => {
+            if attr_is(c, "load_balancer_type", "gateway") {
+                .Skip
+            } else {
+                expects_true(c, "access_logs/[0]/enabled/[0]", .Fail)
+            }
+        },
+        // checkov forbids the text of the expression -1, which no rendered value equals.
+        "CKV_AWS_115" => {
+            let values: Vec<TVal> = []
+            based(c, "reserved_concurrent_executions/[0]", true, values, false, .Fail)
+        },
+        "CKV_AWS_131" => {
+            if attr_in(c, "load_balancer_type", ["gateway", "network"]) {
+                .Skip
+            } else {
+                expects_true(c, "drop_invalid_header_fields", .Fail)
+            }
+        },
+        "CKV_AWS_134" => {
+            if attr_is(c, "engine", "memcached") {
+                .Skip
+            } else if member(c, "snapshot_retention_limit") is .Some(.Str(_)) {
+                // A quoted "0" is not the number 0.
+                .Pass
+            } else {
+                forbids(c, "snapshot_retention_limit", TVal.Num(0.0), .Fail)
+            }
+        },
+        "CKV_AWS_148" | "CKV_AWS_196" | "CKV_AWS_198" | "CKV_AWS_205" | "CKV_AWS_273" => .Fail,
+        "CKV_AWS_153" => pass_if(has(c, "tag") || has(c, "tags")),
+        "CKV_AWS_152" => {
+            if !has(c, "load_balancer_type") || attr_is(c, "load_balancer_type", "application") {
+                .Skip
+            } else {
+                expects_true(c, "enable_cross_zone_load_balancing", .Fail)
+            }
+        },
+        "CKV_AWS_161" => {
+            if attr_in(c, "engine", ["mysql", "postgres"]) {
+                expects_true(c, "iam_database_authentication_enabled", .Fail)
+            } else {
+                .Skip
+            }
+        },
+        "CKV_AWS_165" => .Pass,
+        "CKV_AWS_174" => tls_version(c),
+        "CKV_AWS_197" => {
+            if attr_is(c, "engine_type", "RabbitMQ") { .Skip } else { expects_true(c, "logs/[0]/audit", .Fail) }
+        },
+        "CKV_AWS_303" => forbids(c, "permissions/[0]/account_ids", TVal.Str("All"), .Pass),
+        "CKV_AWS_308" => cache_encrypted(c),
+        "CKV_AWS_322" => {
+            if attr_is(c, "engine", "memcached") {
+                .Skip
+            } else {
+                expects_true(c, "auto_minor_version_upgrade", .Pass)
+            }
+        },
+        "CKV_AWS_328" => forbids(c, "desync_mitigation_mode", TVal.Str("monitor"), .Pass),
+        "CKV_AWS_329" => forbids(c, "root_directory/[0]/path", TVal.Str("/"), .Fail),
+        "CKV_AWS_331" => forbids(c, "auto_accept_shared_attachments", TVal.Str("enable"), .Pass),
+        "CKV_AWS_337" => secure_parameter(c),
+        "CKV_AWS_354" => insights_key(c),
+        "CKV_AWS_360" | "CKV_AWS_361" => retained_a_week(c),
+        _ => return .None,
+    }
+    .Some(out)
+}

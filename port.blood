@@ -1,0 +1,149 @@
+/// The second set of checks, ported one by one from checkov 3.4.20 (Apache-2.0, see NOTICE), under
+/// terraform/checks/{resource,data,provider}/aws/. This file holds the dispatch and the helpers
+/// that read a configuration the way those classes do; the checks are in port_*.blood.
+namespace tfscan
+
+/// The blocks `id` looks at: a resource type, or `data:<type>` / `provider:<name>`.
+pub fn port_types(id: str) -> Vec<str> {
+    match id {
+        "CKV_AWS_7" => ["aws_kms_key"],
+        "CKV_AWS_9" | "CKV_AWS_10" | "CKV_AWS_13" => ["aws_iam_account_password_policy"],
+        "CKV_AWS_28" => ["aws_dynamodb_table"],
+        "CKV_AWS_40" => ["aws_iam_user_policy", "aws_iam_policy_attachment", "aws_iam_user_policy_attachment"],
+        "CKV_AWS_50" | "CKV_AWS_115" => ["aws_lambda_function"],
+        "CKV_AWS_91" | "CKV_AWS_131" | "CKV_AWS_152" => ["aws_lb", "aws_alb"],
+        "CKV_AWS_134" | "CKV_AWS_322" => ["aws_elasticache_cluster"],
+        "CKV_AWS_148" => ["aws_default_vpc"],
+        "CKV_AWS_153" => ["aws_autoscaling_group"],
+        "CKV_AWS_161" => ["aws_db_instance"],
+        "CKV_AWS_165" => ["aws_dynamodb_global_table"],
+        "CKV_AWS_174" => ["aws_cloudfront_distribution"],
+        "CKV_AWS_196" => ["aws_elasticache_security_group"],
+        "CKV_AWS_197" => ["aws_mq_broker"],
+        "CKV_AWS_198" => ["aws_db_security_group"],
+        "CKV_AWS_205" => ["aws_ami_launch_permission"],
+        "CKV_AWS_273" => ["aws_iam_user"],
+        "CKV_AWS_303" => ["aws_ssm_document"],
+        "CKV_AWS_308" => ["aws_api_gateway_method_settings"],
+        "CKV_AWS_328" => ["aws_elb", "aws_lb", "aws_alb"],
+        "CKV_AWS_329" => ["aws_efs_access_point"],
+        "CKV_AWS_331" => ["aws_ec2_transit_gateway"],
+        "CKV_AWS_337" => ["aws_ssm_parameter"],
+        "CKV_AWS_354" => ["aws_db_instance", "aws_rds_cluster_instance"],
+        "CKV_AWS_360" => ["aws_docdb_cluster"],
+        "CKV_AWS_361" => ["aws_neptune_cluster"],
+        _ => [],
+    }
+}
+
+pub fn port_ids() -> Vec<str> {
+    let out: Vec<str> = []
+    for n in [
+        7u64, 9, 10, 13, 28, 40, 50, 91, 115, 131, 134, 148, 152, 153, 161, 165, 174, 196, 197, 198,
+        205, 273, 303, 308, 322, 328, 329, 331, 337, 354, 360, 361,
+    ] {
+        out.push("CKV_AWS_${n}")
+    }
+    out
+}
+
+pub fn run_port(id: str, t: str, c: TVal) -> Verdict {
+    match run_values(id, t, c) {
+        .Some(v) => v,
+        .None => .Skip,
+    }
+}
+
+/// `conf[name][0]`: an attribute's value, or the first block of that name.
+pub fn get0(c: TVal, name: str) -> Option<TVal> {
+    let .Some(v) = member(c, name) else { return .None }
+    if is_block(c, name) { return .Some(first(v)) }
+    .Some(v.clone())
+}
+
+/// What `for x in conf[name]` visits: every block, or the single attribute value.
+pub fn each(c: TVal, name: str) -> Vec<TVal> {
+    let out: Vec<TVal> = []
+    let .Some(v) = member(c, name) else { return out }
+    if is_block(c, name) {
+        if v is .List(xs) {
+            for x in xs { out.push(x.clone()) }
+            return out
+        }
+    }
+    out.push(v.clone())
+    out
+}
+
+/// The text of a value that is a string to checkov: a literal, or an expression left unrendered.
+pub fn text_value(v: TVal) -> Option<str> {
+    match v {
+        .Str(s) => .Some(s.clone()),
+        .Unknown(s) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+pub fn equals(v: TVal, want: str) -> bool {
+    if text_value(v) is .Some(s) { return s == want }
+    false
+}
+
+/// `conf.get(name) == [want]` for an attribute.
+pub fn attr_is(c: TVal, name: str, want: str) -> bool {
+    let .Some(v) = member(c, name) else { return false }
+    !is_block(c, name) && equals(v, want)
+}
+
+/// `conf.get(name, [None])[0] in allowed`.
+pub fn attr_in(c: TVal, name: str, allowed: Vec<str>) -> bool {
+    let .Some(v) = member(c, name) else { return false }
+    if is_block(c, name) { return false }
+    if text_value(v) is .Some(s) { return allowed.contains(s) }
+    false
+}
+
+/// Python's `needle in v`: an element of a list, part of a string, or a key of an object.
+pub fn py_in(v: TVal, needle: str) -> bool {
+    match v {
+        .List(xs) => {
+            for x in xs {
+                if equals(x, needle) { return true }
+            }
+            false
+        },
+        .Str(s) => s.contains(needle),
+        .Unknown(s) => s.contains(needle),
+        .Obj(_) => has(v, needle),
+        _ => false,
+    }
+}
+
+/// The truthiness of `conf.get(name)[0]`; false when absent.
+pub fn set_and_true(c: TVal, name: str) -> bool {
+    if get0(c, name) is .Some(v) { return truthy(v) }
+    false
+}
+
+/// The elements of a list, or the value itself (checkov's `force_list`).
+pub fn listed(v: TVal) -> Vec<TVal> {
+    let out: Vec<TVal> = []
+    if v is .List(xs) {
+        for x in xs { out.push(x.clone()) }
+    } else {
+        out.push(v.clone())
+    }
+    out
+}
+
+/// A number as checkov sees it after rendering, which turns numeric strings into numbers.
+pub fn as_number(v: TVal) -> Option<f64> {
+    match v {
+        .Num(n) => .Some(n),
+        .Bool(b) => .Some(if b { 1.0 } else { 0.0 }),
+        .Str(s) => try { .Some(std.num.parse_i64(s)?.to_f64()) } catch { _ => .None },
+        _ => .None,
+    }
+}
+
+pub fn pass_if(ok: bool) -> Verdict { if ok { .Pass } else { .Fail } }

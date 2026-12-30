@@ -127,12 +127,21 @@ priv fn scan(a: Args, selected: Vec<str>) -> Scan needs { std.sys.Fs, std.sys.En
     let lines: Vec<str> = []
     let found: Vec<Finding> = []
     let by_line: Map<str, u64> = Map.new<str, u64>()
+    let covering: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
     for res in resources {
-        for id in selected {
+        let key = block_key(res)
+        if !covering.contains_str(key) {
+            let ids: Vec<str> = []
+            for id in selected {
+                if applies(id, res) { ids.push(id.clone()) }
+            }
+            covering.insert(key.clone(), ids)
+        }
+        let ids: Vec<str> = covering.get_cloned(key) ?? []
+        for id in ids {
             let verdict: str = ""
             let note: str = ""
             if suppression(res.skipped, id) is .Some(reason) {
-                if !applies(id, res) { continue }
                 verdict = "SKIPPED"
                 note = reason.clone()
             } else {
