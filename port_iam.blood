@@ -1,0 +1,341 @@
+/// The IAM analysis checks: what a policy allows without limiting it to a resource.
+/// Follows checkov 3.4.20's checks/{data,resource}/base_cloudsplaining_*_iam_check.py (Apache-2.0)
+/// and cloudsplaining's scan/policy_document.py and scan/statement_detail.py (BSD-3, see NOTICE),
+/// over the action table in iam.blood.
+namespace tfscan
+
+/// An action of an expanded statement: as named, with what the table says about it.
+priv struct Action {
+    name: str,
+    /// Its canonical name when it can be limited to a resource, else empty.
+    restrictable: str,
+    /// `w`, `p` or `o`.
+    level: u8,
+}
+
+priv struct Statement {
+    allow: bool,
+    deny: bool,
+    condition: bool,
+    wildcard: bool,
+    actions: Vec<Action>,
+}
+
+/// Every action of `service`, as `(code, name)`.
+priv fn service_actions(service: str, mut out: Vec<(u8, str)>) {
+    let table = iam_actions(service)
+    if table.is_empty() { return }
+    for entry in table.split(",") {
+        let name: str = entry[1..].clone()
+        out.push((entry.byte(0), name))
+    }
+}
+
+priv fn upper_code(c: u8) -> bool { c >= 'A' && c <= 'Z' }
+
+priv fn action_from(service: str, code: u8, name: str) -> Action {
+    let full = "${service}:${name}"
+    let level: u8 = if upper_code(code) { code + 32 } else { code }
+    Action { name: full.clone(), restrictable: if upper_code(code) { full } else { "" }, level }
+}
+
+/// A written action looked up in the table; the service prefix is case sensitive there.
+priv fn named(written: str) -> Option<Action> {
+    let parts: Vec<str> = []
+    for part in written.split(":") { parts.push(part.clone()) }
+    if parts.len() != 2 { return .None }
+    let actions: Vec<(u8, str)> = []
+    service_actions(parts[0], mut actions)
+    let wanted = lower_case(parts[1])
+    for a in actions {
+        if lower_case(a.1) == wanted {
+            let found = action_from(parts[0], a.0, a.1)
+            let restrictable: str = found.restrictable.clone()
+            return .Some(Action { name: written.clone(), restrictable, level: found.level })
+        }
+    }
+    .Some(Action { name: written.clone(), restrictable: "", level: 'o' })
+}
+
+/// `determine_actions_to_expand` for one entry. `.None` where checkov raises.
+priv fn expand_action(written: str, mut out: Vec<Action>) -> bool {
+    if written == "*" {
+        for service in iam_services().split(",") {
+            let actions: Vec<(u8, str)> = []
+            service_actions(service.clone(), mut actions)
+            for a in actions { out.push(action_from(service.clone(), a.0, a.1)) }
+        }
+        return true
+    }
+    if written.contains("*") {
+        let service = ""
+        for part in written.split(":") {
+            service = part.clone()
+            break
+        }
+        let actions: Vec<(u8, str)> = []
+        service_actions(service, mut actions)
+        let pattern = lower_case(written)
+        let any = false
+        for a in actions {
+            if wildcard(pattern, lower_case("${service}:${a.1}")) {
+                out.push(action_from(service, a.0, a.1))
+                any = true
+            }
+        }
+        if any { return true }
+    }
+    let .Some(action) = named(written) else { return false }
+    out.push(action.clone())
+    true
+}
+
+/// The statements of a policy, or `.None` when cloudsplaining cannot analyse it.
+priv fn analyse(statements: Vec<TVal>) -> Option<Vec<Statement>> {
+    let out: Vec<Statement> = []
+    for raw in statements {
+        if !(raw is .Obj(_)) { return .None }
+        let .Some(effect) = member(raw, "Effect") else { return .None }
+        let resources: Vec<TVal> = []
+        if member(raw, "Resource") is .Some(r) {
+            if truthy(r) {
+                for x in listed(r) { resources.push(x.clone()) }
+            }
+        }
+        let everything = false
+        for r in resources {
+            if equals(r, "*") { everything = true }
+        }
+        let allow = equals(effect, "Allow")
+        let deny = equals(effect, "Deny")
+        let actions: Vec<Action> = []
+        let written = member(raw, "Action") ?? TVal.Null
+        if truthy(written) {
+            for x in listed(written) {
+                let .Some(text) = text_value(x) else { return .None }
+                if !expand_action(text, mut actions) { return .None }
+            }
+        } else {
+            let excluded = member(raw, "NotAction") ?? TVal.Null
+            if !truthy(excluded) { return .None }
+            if allow {
+                // With named resources checkov derives the actions from their ARNs: not done here.
+                if !everything { return .None }
+                let not: Vec<Action> = []
+                for x in listed(excluded) {
+                    let .Some(text) = text_value(x) else { return .None }
+                    if !expand_action(text, mut not) { return .None }
+                }
+                let skipped: Map<str, bool> = Map.new<str, bool>()
+                for a in not { skipped.insert(lower_case(a.name), true) }
+                let all: Vec<Action> = []
+                if !expand_action("*", mut all) { return .None }
+                for a in all {
+                    if !skipped.contains_str(lower_case(a.name)) { actions.push(a.clone()) }
+                }
+            }
+        }
+        out.push(Statement {
+            allow,
+            deny,
+            condition: truthy(member(raw, "Condition") ?? TVal.Null),
+            wildcard: everything,
+            actions,
+        })
+    }
+    .Some(out)
+}
+
+priv fn restricts_something(s: Statement) -> bool {
+    for a in s.actions {
+        if !a.restrictable.is_empty() { return true }
+    }
+    false
+}
+
+priv fn denied(statements: Vec<Statement>) -> Map<str, bool> {
+    let out: Map<str, bool> = Map.new<str, bool>()
+    for s in statements {
+        if !s.deny { continue }
+        for a in s.actions { out.insert(a.name.clone(), true) }
+    }
+    out
+}
+
+/// Write or Permissions management on every resource, with no condition.
+priv fn has_level(statements: Vec<Statement>, level: u8) -> bool {
+    for s in statements {
+        if !s.allow || s.condition || !s.wildcard || !restricts_something(s) { continue }
+        for a in s.actions {
+            if !a.restrictable.is_empty() && a.level == level { return true }
+        }
+    }
+    false
+}
+
+/// `all_allowed_unrestricted_actions`, lower case.
+priv fn unrestricted(statements: Vec<Statement>) -> Map<str, bool> {
+    let gone = denied(statements)
+    let out: Map<str, bool> = Map.new<str, bool>()
+    for s in statements {
+        if !s.allow || s.condition || !s.wildcard { continue }
+        for a in s.actions {
+            if !a.restrictable.is_empty() && !gone.contains_str(a.restrictable) {
+                out.insert(lower_case(a.restrictable), true)
+            }
+        }
+    }
+    out
+}
+
+/// `all_allowed_unrestrictable_actions`, lower case.
+priv fn unrestrictable(statements: Vec<Statement>) -> Map<str, bool> {
+    let gone = denied(statements)
+    let out: Map<str, bool> = Map.new<str, bool>()
+    for s in statements {
+        if !s.allow || s.condition { continue }
+        // The set difference of the names as written and the canonical restrictable ones.
+        let limited: Map<str, bool> = Map.new<str, bool>()
+        for a in s.actions {
+            if !a.restrictable.is_empty() { limited.insert(a.restrictable.clone(), true) }
+        }
+        for a in s.actions {
+            if !limited.contains_str(a.name) && !gone.contains_str(a.name) { out.insert(lower_case(a.name), true) }
+        }
+    }
+    out
+}
+
+priv fn any_allowed(statements: Vec<Statement>, names: Vec<str>) -> bool {
+    let limited = unrestricted(statements)
+    let others = unrestrictable(statements)
+    for name in names {
+        if limited.contains_str(name) || others.contains_str(name) { return true }
+    }
+    false
+}
+
+priv fn exfiltration(statements: Vec<Statement>) -> bool {
+    any_allowed(statements, [
+        "s3:getobject", "ssm:getparameter", "ssm:getparameters", "ssm:getparametersbypath",
+        "secretsmanager:getsecretvalue",
+    ])
+}
+
+priv fn credentials(statements: Vec<Statement>) -> bool {
+    // ecr:GetAuthorizationToken is excluded by the check.
+    any_allowed(statements, [
+        "airflow:createclitoken", "airflow:createweblogintoken", "appsync:createapikey", "chime:createapikey",
+        "cloud9:createenvironmenttoken", "codeartifact:getauthorizationtoken", "codepipeline:pollforjobs",
+        "cognito-identity:getopenidtoken", "cognito-identity:getopenidtokenfordeveloperidentity",
+        "cognito-identity:getcredentialsforidentity", "cognito-idp:getsigningcertificate",
+        "connect:getfederationtoken", "connect:getfederationtokens", "ec2:getpassworddata",
+        "ecr-public:getauthorizationtoken", "emr-containers:getmanagedendpointsessioncredentials",
+        "finspace-api:getprogrammaticaccesscredentials", "gamelift:requestuploadcredentials",
+        "gamelift:getinstanceaccess", "gamelist:getcomputeaccess", "gamelist:getcomputeauthtoken",
+        "grafana:createworkspaceapikey", "iam:createaccesskey", "iam:createloginprofile",
+        "iam:createservicespecificcredential", "iam:resetservicespecificcredential", "iam:updateaccesskey",
+        "license-manager:getaccesstoken", "lightsail:getinstanceaccessdetails",
+        "lightsail:downloaddefaultkeypair", "lightsail:createbucketaccesskey",
+        "lightsail:getrelationaldatabasemasteruserpassword", "mediapackage:rotatechannelcredentials",
+        "mediapackage:rotateingestendpointcredentials", "rds-db:connect", "redshift:getclustercredentials",
+        "redshift:getclustercredentialswithiam", "redshift-serverless:getcredentials", "sso:getrolecredentials",
+        "sts:assumerole", "sts:assumerolewithsaml", "sts:assumerolewithwebidentity", "sts:getfederationtoken",
+        "sts:getsessiontoken",
+    ])
+}
+
+/// The privilege escalation paths published by Rhino Security Labs: all actions of one of them.
+priv fn escalation(statements: Vec<Statement>) -> bool {
+    let limited = unrestricted(statements)
+    let others = unrestrictable(statements)
+    let methods: Vec<str> = [
+        "iam:createaccesskey", "iam:createloginprofile", "iam:updateloginprofile", "iam:addusertogroup",
+        "iam:createpolicyversion", "iam:setdefaultpolicyversion", "iam:attachuserpolicy",
+        "iam:attachgrouppolicy", "iam:attachrolepolicy sts:assumerole", "iam:putuserpolicy",
+        "iam:putgrouppolicy", "iam:putrolepolicy sts:assumerole",
+        "iam:updateassumerolepolicy sts:assumerole", "iam:passrole ec2:runinstances",
+        "iam:passrole lambda:createfunction lambda:invokefunction",
+        "iam:passrole lambda:createfunction lambda:createeventsourcemapping dynamodb:createtable dynamodb:putitem",
+        "iam:passrole lambda:createfunction lambda:createeventsourcemapping",
+        "iam:passrole glue:createdevendpoint", "iam:passrole cloudformation:createstack",
+        "iam:passrole datapipeline:createpipeline", "glue:updatedevendpoint", "lambda:updatefunctioncode",
+    ]
+    for method in methods {
+        let all = true
+        for name in method.split(" ") {
+            let wanted: str = name.clone()
+            if !limited.contains_str(wanted) && !others.contains_str(wanted) { all = false }
+        }
+        if all { return true }
+    }
+    false
+}
+
+/// `convert_terraform_conf_to_iam_policy`: the statements of an `aws_iam_policy_document`.
+priv fn document_statements(c: TVal) -> Option<Vec<TVal>> {
+    let out: Vec<TVal> = []
+    for block in each(c, "statement") {
+        if !(block is .Obj(_)) { return .None }
+        let statement: Map<str, TVal> = Map.new<str, TVal>()
+        for pair in [("actions", "Action"), ("resources", "Resource"), ("not_actions", "NotAction"), ("effect", "Effect")] {
+            if member(block, pair.0) is .Some(v) { statement.insert(pair.1.clone(), v.clone()) }
+        }
+        if !has(block, "effect") { statement.insert("Effect", TVal.Str("Allow")) }
+        if has(block, "condition") {
+            for condition in each(block, "condition") {
+                if !has(condition, "test") || !has(condition, "variable") || !has(condition, "values") { return .None }
+            }
+            statement.insert("Condition", TVal.Bool(true))
+        }
+        out.push(TVal.Obj(statement))
+    }
+    .Some(out)
+}
+
+priv fn iam_finding(id: str, statements: Vec<Statement>) -> bool {
+    match id {
+        "CKV_AWS_107" | "CKV_AWS_287" => credentials(statements),
+        "CKV_AWS_108" | "CKV_AWS_288" => exfiltration(statements),
+        "CKV_AWS_109" | "CKV_AWS_289" => has_level(statements, 'p'),
+        "CKV_AWS_110" | "CKV_AWS_286" => escalation(statements),
+        "CKV_AWS_111" | "CKV_AWS_290" => has_level(statements, 'w'),
+        _ => unrestricted(statements).len() > 0,
+    }
+}
+
+priv fn judged(id: str, statements: Vec<TVal>) -> Verdict {
+    let .Some(analysed) = analyse(statements) else { return .Skip }
+    if iam_finding(id, analysed) { .Fail } else { .Pass }
+}
+
+/// The checks on `data "aws_iam_policy_document"`.
+pub fn iam_document_check(id: str, c: TVal) -> Verdict {
+    if !has(c, "statement") { return .Pass }
+    let .Some(statements) = document_statements(c) else { return .Skip }
+    judged(id, statements)
+}
+
+/// The checks on resources that carry a policy.
+pub fn iam_resource_check(id: str, t: str, c: TVal) -> Verdict {
+    let name = if t == "aws_ssoadmin_permission_set_inline_policy" { "inline_policy" } else { "policy" }
+    let .Some(raw) = member(c, name) else { return .Pass }
+    let fns: Map<str, hcl.Func> = Map.new<str, hcl.Func>()
+    let .Some(policy) = policy_of(raw, fns) else { return .Skip }
+    if !(policy is .Obj(_)) { return .Skip }
+    match member(policy, "Statement") {
+        .None => .Pass,
+        .Some(v) => judged(id, listed(v)),
+    }
+}
+
+pub fn run_iam(id: str, t: str, c: TVal) -> Option<Verdict> {
+    let out: Verdict = match id {
+        "CKV_AWS_107" | "CKV_AWS_108" | "CKV_AWS_109" | "CKV_AWS_110" | "CKV_AWS_111" | "CKV_AWS_356" =>
+            iam_document_check(id, c),
+        "CKV_AWS_286" | "CKV_AWS_287" | "CKV_AWS_288" | "CKV_AWS_289" | "CKV_AWS_290" | "CKV_AWS_355" =>
+            iam_resource_check(id, t, c),
+        _ => return .None,
+    }
+    .Some(out)
+}
