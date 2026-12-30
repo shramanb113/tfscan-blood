@@ -437,7 +437,8 @@ priv fn emr_configuration(id: str, c: TVal) -> Verdict {
         return pass_if(mentions(raw, "SSE-KMS"))
     }
     let .Some(config) = document_at(c, "configuration") else { return .Skip }
-    if !has_members(config) { return .Skip }
+    // An empty heredoc document is not a dictionary to checkov; an empty jsonencode one is.
+    if !has_members(config) && member(c, "configuration") is .Some(.Str(_)) { return .Skip }
     if id == "CKV_AWS_351" {
         return pass_if(found(config, ["EncryptionConfiguration", "EnableInTransitEncryption"]))
     }
@@ -536,7 +537,11 @@ pub fn lower_case(s: str) -> str {
 
 pub fn run_policies(id: str, c: TVal) -> Option<Verdict> {
     let out: Verdict = match id {
-        "CKV_AWS_32" | "CKV_AWS_168" | "CKV_AWS_169" => open_policy(c),
+        "CKV_AWS_32" => {
+            // This one also passes an empty string.
+            if attr_is(c, "policy", "") { .Pass } else { open_policy(c) }
+        },
+        "CKV_AWS_168" | "CKV_AWS_169" => open_policy(c),
         "CKV_AWS_33" => wildcard_principal(c),
         "CKV_AWS_62" => admin_statement(c),
         "CKV_AWS_63" => star_action(c),
