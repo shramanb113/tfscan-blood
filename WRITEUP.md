@@ -81,8 +81,7 @@ and you can do that yourself with `compare.py`.
 
 ## Try it
 
-There's a Linux x86_64 binary, no Blood install needed. The released binary (v0.1.0) is older,
-with fewer checks, so build from source for everything above. Both commands are in the
+There's a Linux x86_64 binary, no Blood install needed. The command is in the
 [README](https://github.com/shramanb113/tfscan-blood). If it disagrees with checkov on your code,
 I'd love to see that case.
 

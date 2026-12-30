@@ -14,12 +14,11 @@ https://github.com/user-attachments/assets/02cfb83b-8802-4eea-ac25-331e27c10589
 Try it on Linux x86_64 (glibc 2.34 or newer), no Blood install needed:
 
 ```sh
-curl -L https://github.com/shramanb113/tfscan-blood/releases/download/v0.1.0/tfscan-linux-x86_64.tar.gz | tar -xz
+curl -L https://github.com/shramanb113/tfscan-blood/releases/download/v0.2.0/tfscan-linux-x86_64.tar.gz | tar -xz
 ./tfscan-linux-x86_64/tfscan -d path/to/terraform
 ```
 
-It is experimental. It covers part of checkov, so run it beside checkov, not instead of it. The released
-binary, hook and action below are v0.1.0, which has fewer checks and options than this source.
+It is experimental. It covers part of checkov, so run it beside checkov, not instead of it.
 
 ## Use it as a pre-commit hook
 
@@ -28,7 +27,7 @@ Add this to `.pre-commit-config.yaml`, then run `pre-commit install`:
 ```yaml
 repos:
   - repo: https://github.com/shramanb113/tfscan-blood
-    rev: 0b9508e262fdaba75b3181af8a7236727003168d
+    rev: 4c98cd3589b9770632c1f7f7544d9794c33b6056
     hooks:
       - id: tfscan
 ```
@@ -45,7 +44,7 @@ Linux x86_64 runners only:
 
 ```yaml
 - uses: actions/checkout@v4
-- uses: shramanb113/tfscan-blood@9deb83c26e30353a4bc9bc3c0b56538675f4eef4
+- uses: shramanb113/tfscan-blood@4c98cd3589b9770632c1f7f7544d9794c33b6056
   with:
     directory: .        # optional
     soft-fail: "false"  # "true" reports findings without failing the job
@@ -99,9 +98,6 @@ resource, file and line range, the calling module block, the code of a failed bl
 given in a `checkov:skip` comment. It has no colour, and no guide links: checkov 3.4.20 has none when
 run offline. `--skip-path` patterns support literals, `.`, classes, groups, `|`, `*`, `+`, `?`, `^`
 and `$`; a pattern using anything else is matched as plain text only.
-
-A release up to v0.1.0 has only `-d`, `--check`, `--watch`, `--list` and `--parse-only`, and always
-prints the line format.
 
 Exit code: `0` all passed, `1` findings, `2` error.
 
