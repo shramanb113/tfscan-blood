@@ -1,0 +1,557 @@
+/// Checks that read a policy document, a JSON attribute or a web ACL (Apache-2.0, see NOTICE; the
+/// public-access analysis follows cloudsplaining's scan/resource_policy_document.py, BSD-3).
+namespace tfscan
+
+/// The document held by attribute `name`: an object, or JSON text that parses to one.
+priv fn document_at(c: TVal, name: str) -> Option<TVal> {
+    let .Some(v) = member(c, name) else { return .None }
+    let fns: Map<str, hcl.Func> = Map.new<str, hcl.Func>()
+    let .Some(doc) = policy_of(v, fns) else { return .None }
+    if doc is .Obj(_) { return .Some(doc.clone()) }
+    .None
+}
+
+priv fn statements_of(policy: TVal) -> Vec<TVal> {
+    match member(policy, "Statement") {
+        .None => [],
+        .Some(v) => listed(v),
+    }
+}
+
+priv fn star_in(v: TVal) -> bool {
+    match v {
+        .Str(s) => s == "*",
+        .List(_) => py_in(v, "*"),
+        _ => false,
+    }
+}
+
+/// Whether `Principal.AWS` is, or lists, `*`.
+priv fn any_aws(principal: TVal) -> bool {
+    if member(principal, "AWS") is .Some(aws) { return star_in(aws) }
+    false
+}
+
+priv fn wildcard_principal(c: TVal) -> Verdict {
+    let .Some(policy) = document_at(c, "policy") else { return .Pass }
+    for statement in statements_of(policy) {
+        let .Some(principal) = member(statement, "Principal") else { continue }
+        if member(statement, "Effect") is .Some(e) {
+            if equals(e, "Deny") { continue }
+        }
+        if has(statement, "Condition") { continue }
+        if any_aws(principal) || star_in(principal) { return .Fail }
+    }
+    .Pass
+}
+
+/// `arn:aws:<partition>::*...`: a principal condition that limits nothing.
+priv fn any_account_arn(v: TVal) -> bool {
+    let .Some(s) = text_value(v) else { return false }
+    regex_match("arn:aws:[a-z0-9-]+::\\*", s)
+}
+
+priv fn restricted(statement: TVal) -> bool {
+    let .Some(condition) = member(statement, "Condition") else { return false }
+    if has(condition, "ArnNotEquals") || has(condition, "ArnNotLike") { return true }
+    for operator in ["ArnEquals", "ArnLike"] {
+        if member(condition, operator) is .Some(values) {
+            for key in ["aws:PrincipalArn", "aws:SourceArn"] {
+                if member(values, key) is .Some(arn) {
+                    if any_account_arn(arn) { return false }
+                }
+            }
+            return true
+        }
+    }
+    let keys: Vec<str> = [
+        "aws:sourceVpce", "aws:SourceVpc", "aws:VpceAccount", "aws:PrincipalOrgPaths", "aws:userid",
+        "aws:PrincipalArn", "aws:PrincipalAccount", "aws:PrincipalOrgID", "aws:Ec2InstanceSourceVpc",
+        "ec2:SourceInstanceArn", "lambda:SourceFunctionArn", "ssm:SourceInstanceArn",
+    ]
+    for operator in ["StringEquals", "StringEqualsIgnoreCase", "StringLike"] {
+        if member(condition, operator) is .Some(values) {
+            for key in keys {
+                if has(values, key) { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn bucket_any_principal(c: TVal) -> Verdict {
+    if !has(c, "policy") { return .Skip }
+    let .Some(policy) = document_at(c, "policy") else { return .Skip }
+    if !has(policy, "Statement") { return .Pass }
+    let statements = statements_of(policy)
+    let effects = false
+    for statement in statements {
+        if has(statement, "Effect") { effects = true }
+    }
+    if !effects { return .Skip }
+    for statement in statements {
+        let .Some(effect) = member(statement, "Effect") else { continue }
+        if equals(effect, "Deny") { continue }
+        let .Some(principal) = member(statement, "Principal") else { continue }
+        if equals(principal, "*") || any_aws(principal) { return pass_if(restricted(statement)) }
+    }
+    .Pass
+}
+
+priv fn policy_lockout(c: TVal) -> Verdict {
+    let .Some(policy) = document_at(c, "policy") else { return .Pass }
+    let fails: Vec<str> = ["s3:PutBucketPolicy", "s3:*BucketPolicy", "s3:Put*", "s3:*", "*"]
+    for statement in statements_of(policy) {
+        if has(statement, "Condition") || has(statement, "NotAction") { continue }
+        let .Some(effect) = member(statement, "Effect") else { continue }
+        if !equals(effect, "Deny") { continue }
+        // A missing Principal or Action raises in checkov, which then passes.
+        let .Some(principal) = member(statement, "Principal") else { return .Pass }
+        let everyone = equals(principal, "*") || any_aws(principal)
+        let .Some(action) = member(statement, "Action") else { return .Pass }
+        if !everyone { continue }
+        for item in listed(action) {
+            if text_value(item) is .Some(s) {
+                if fails.contains(s) { return .Fail }
+            }
+        }
+    }
+    .Pass
+}
+
+priv fn admin_statement(c: TVal) -> Verdict {
+    let name = if has(c, "policy") {
+        "policy"
+    } else if has(c, "inline_policy") {
+        "inline_policy"
+    } else {
+        return .Pass
+    }
+    let .Some(policy) = document_at(c, name) else { return .Pass }
+    for statement in statements_of(policy) {
+        if !(statement is .Obj(_)) { return .Pass }
+        let .Some(action) = member(statement, "Action") else { continue }
+        let allow = if member(statement, "Effect") is .Some(e) { equals(e, "Allow") } else { true }
+        let resource = member(statement, "Resource") ?? TVal.Str("")
+        if allow && any_item(action, "*") && any_item(resource, "*") { return .Fail }
+    }
+    .Pass
+}
+
+/// Whether the value is `want` or a list holding it.
+priv fn any_item(v: TVal, want: str) -> bool {
+    for item in listed(v) {
+        if equals(item, want) { return true }
+    }
+    false
+}
+
+priv fn star_action(c: TVal) -> Verdict {
+    let name = if has(c, "policy") {
+        "policy"
+    } else if has(c, "inline_policy") {
+        "inline_policy"
+    } else {
+        return .Pass
+    }
+    let .Some(policy) = document_at(c, name) else { return .Pass }
+    for statement in statements_of(policy) {
+        if !(statement is .Obj(_)) { return .Pass }
+        let .Some(action) = member(statement, "Action") else { continue }
+        let allow = if member(statement, "Effect") is .Some(e) { equals(e, "Allow") } else { true }
+        if allow && any_item(action, "*") { return .Fail }
+    }
+    .Pass
+}
+
+/// What a resource policy statement lets the whole internet do, if anything.
+priv enum Exposure {
+    None
+    Public
+    /// cloudsplaining raises a type error: checkov answers UNKNOWN.
+    Unreadable
+}
+
+priv fn arn_public(v: TVal) -> Exposure {
+    let .Some(arn) = text_value(v) else { return Exposure.Unreadable }
+    if arn == "*" { return Exposure.Public }
+    if !arn.starts_with("arn:") { return Exposure.None }
+    let parts: Vec<str> = []
+    for part in arn.split(":") { parts.push(part.clone()) }
+    if parts.len() < 6 { return if arn.contains("*") { Exposure.Public } else { Exposure.None } }
+    if parts[2] == "s3" { return Exposure.None }
+    if parts[4].is_empty() && parts[2].is_empty() { return Exposure.Public }
+    if parts[4] == "*" { Exposure.Public } else { Exposure.None }
+}
+
+priv fn condition_category(key: str) -> str {
+    match lower_case(key) {
+        "aws:sourcearn" | "aws:principalarn" => "arn",
+        "aws:sourceowner" | "aws:sourceaccount" | "aws:principalaccount" | "kms:calleraccount" => "account",
+        "aws:principalorgid" | "aws:principalorgpaths" => "organization",
+        "aws:userid" => "userid",
+        "aws:sourceip" => "cidr",
+        "aws:sourcevpc" => "vpc",
+        "aws:sourcevpce" => "vpce",
+        "saml:aud" => "saml-endpoint",
+        _ => "",
+    }
+}
+
+priv fn relevant_operator(operator: str) -> bool {
+    let name = lower_case(operator)
+    for prefix in ["forallvalues:", "foranyvalue:"] {
+        if name.starts_with(prefix) {
+            let rest: str = name[prefix.len()..].clone()
+            name = rest
+        }
+    }
+    name.starts_with("arnequals") || name.starts_with("arnlike") || name.starts_with("stringequals")
+        || name.starts_with("stringlike") || name.starts_with("ipaddress")
+}
+
+priv fn condition_public(category: str, v: TVal) -> Exposure {
+    if category == "arn" { return arn_public(v) }
+    let public = if category == "cidr" {
+        let .Some(s) = text_value(v) else { return Exposure.Unreadable }
+        s.ends_with("/0")
+    } else if category == "organization" {
+        py_in(v, "o-*")
+    } else if category == "userid" {
+        let .Some(s) = text_value(v) else { return Exposure.Unreadable }
+        // `find("*") != len - 1`: the first star is not the last character.
+        let first = s.len()
+        for i in 0u64..s.len() {
+            if s.byte(i) == '*' {
+                first = i
+                break
+            }
+        }
+        first == s.len() || first + 1 != s.len()
+    } else {
+        py_in(v, "*")
+    }
+    if public { Exposure.Public } else { Exposure.None }
+}
+
+/// The limiting conditions of a statement: (category, value).
+priv fn conditions(statement: TVal, mut out: Vec<(str, TVal)>) -> bool {
+    let .Some(condition) = member(statement, "Condition") else { return true }
+    if !truthy(condition) { return true }
+    let .Obj(operators) = condition else { return false }
+    let names = operators.keys_view()
+    let contexts = operators.values_view()
+    for i in 0u64..names.len() {
+        if !relevant_operator(names[i]) { continue }
+        let .Obj(context) = contexts[i] else { return false }
+        let keys = context.keys_view()
+        let values = context.values_view()
+        for j in 0u64..keys.len() {
+            let category = condition_category(keys[j])
+            if category.is_empty() { continue }
+            for v in listed(values[j]) { out.push((category.clone(), v.clone())) }
+        }
+    }
+    true
+}
+
+priv fn principals(statement: TVal, mut out: Vec<TVal>) {
+    let .Some(principal) = member(statement, "Principal") else { return }
+    if !truthy(principal) { return }
+    if principal is .Obj(_) {
+        for key in ["AWS", "Federated", "Service"] {
+            if member(principal, key) is .Some(v) {
+                for x in listed(v) { out.push(x.clone()) }
+            }
+        }
+    } else {
+        out.push(principal.clone())
+    }
+}
+
+/// `ResourcePolicyDocument(policy).internet_accessible_actions` being non-empty. `.None` when
+/// checkov's constructor fails on a statement without an `Effect`.
+priv fn internet_accessible(policy: TVal) -> Option<Exposure> {
+    let found = false
+    for statement in statements_of(policy) {
+        if !(statement is .Obj(_)) { return .Some(Exposure.Unreadable) }
+        let .Some(effect) = member(statement, "Effect") else { return .None }
+        let limits: Vec<(str, TVal)> = []
+        if !conditions(statement, mut limits) { return .Some(Exposure.Unreadable) }
+        if equals(effect, "Deny") { continue }
+        let actions = member(statement, "Action") ?? TVal.Null
+        if !truthy(actions) { continue }
+        let public = false
+        for limit in limits {
+            match condition_public(limit.0, limit.1) {
+                .Public => { public = true },
+                .Unreadable => return .Some(Exposure.Unreadable),
+                .None => {},
+            }
+        }
+        if limits.len() == 0 {
+            let who: Vec<TVal> = []
+            principals(statement, mut who)
+            for p in who {
+                match arn_public(p) {
+                    .Public => { public = true },
+                    .Unreadable => return .Some(Exposure.Unreadable),
+                    .None => {},
+                }
+                if public { break }
+            }
+        }
+        if public { found = true }
+    }
+    .Some(if found { Exposure.Public } else { Exposure.None })
+}
+
+priv fn exposure_verdict(policy: TVal) -> Verdict {
+    match internet_accessible(policy) {
+        .None => .Skip,
+        .Some(e) => match e {
+            .Public => .Fail,
+            .Unreadable => .Skip,
+            .None => .Pass,
+        },
+    }
+}
+
+/// The queue, topic and repository policy checks: only a rendered document is analysed.
+priv fn open_policy(c: TVal) -> Verdict {
+    if !has(c, "policy") { return .Pass }
+    let .Some(policy) = document_at(c, "policy") else { return .Skip }
+    exposure_verdict(policy)
+}
+
+priv fn glacier_policy(c: TVal) -> Verdict {
+    let .Some(raw) = member(c, "access_policy") else { return .Pass }
+    if text_value(raw) is .Some(s) {
+        if regex_match("\\$?\\{?.+.json\\}?", s) { return .Skip }
+    }
+    let .Some(policy) = document_at(c, "access_policy") else { return .Skip }
+    exposure_verdict(policy)
+}
+
+priv fn cross_account_topic(c: TVal) -> Verdict {
+    if !has(c, "policy") { return .Pass }
+    let .Some(policy) = document_at(c, "policy") else { return .Skip }
+    for statement in statements_of(policy) {
+        if !(statement is .Obj(_)) { return .Skip }
+        let .Some(effect) = member(statement, "Effect") else { return .Skip }
+        if !equals(effect, "Allow") { continue }
+        let .Some(principal) = member(statement, "Principal") else { continue }
+        let .Some(aws) = member(principal, "AWS") else { continue }
+        let specific = false
+        for a in listed(aws) {
+            if text_value(a) is .Some(s) {
+                if s.starts_with("arn:aws:iam::") { specific = true }
+            }
+        }
+        let limits: Vec<(str, TVal)> = []
+        if !conditions(statement, mut limits) { return .Skip }
+        if specific && limits.len() == 0 { return .Fail }
+    }
+    .Pass
+}
+
+/// The container definitions as a list of objects, when they were rendered.
+priv fn containers(c: TVal) -> Option<TVal> {
+    let .Some(v) = member(c, "container_definitions") else { return .None }
+    .Some(v.clone())
+}
+
+priv fn container_check(id: str, c: TVal) -> Verdict {
+    let .Some(definitions) = containers(c) else { return .Skip }
+    let list: TVal = if definitions is .Str(s) {
+        let fns: Map<str, hcl.Func> = Map.new<str, hcl.Func>()
+        policy_of(definitions, fns) ?? definitions.clone()
+    } else {
+        definitions.clone()
+    }
+    if id == "CKV_AWS_336" && !truthy(list) { return .Skip }
+    let all: Vec<TVal> = []
+    match list {
+        .List(xs) => {
+            for x in xs { all.push(x.clone()) }
+        },
+        .Obj(_) => { all.push(list.clone()) },
+        _ => return if id == "CKV_AWS_336" { .Pass } else { .Skip },
+    }
+    if id != "CKV_AWS_336" && all.len() == 0 { return .Skip }
+    for container in all {
+        if !(container is .Obj(_)) { continue }
+        let bad = if id == "CKV_AWS_334" {
+            truthy(member(container, "privilege") ?? TVal.Null)
+        } else if id == "CKV_AWS_335" {
+            equals(member(container, "pidMode") ?? TVal.Null, "host")
+        } else {
+            !truthy(member(container, "readonlyRootFilesystem") ?? TVal.Null)
+        }
+        if bad { return .Fail }
+    }
+    .Pass
+}
+
+priv fn privileged_job(c: TVal) -> Verdict {
+    let .Some(properties) = document_at(c, "container_properties") else { return .Skip }
+    pass_if(!truthy(member(properties, "privileged") ?? TVal.Null))
+}
+
+/// Whether `needle` appears in any key or string below `v` (Python's `needle in str(v)`).
+priv fn mentions(v: TVal, needle: str) -> bool {
+    match v {
+        .Str(s) => s.contains(needle),
+        .Unknown(s) => s.contains(needle),
+        .List(xs) => {
+            for x in xs {
+                if mentions(x, needle) { return true }
+            }
+            false
+        },
+        .Obj(m) => {
+            let keys = m.keys_view()
+            let values = m.values_view()
+            for i in 0u64..keys.len() {
+                if keys[i].contains(needle) || mentions(values[i], needle) { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// `find_in_dict` followed by a truth test.
+priv fn found(v: TVal, path: Vec<str>) -> bool {
+    let node = v.clone()
+    for key in path {
+        let .Some(next) = member(node, key) else { return false }
+        node = next.clone()
+    }
+    truthy(node)
+}
+
+priv fn emr_configuration(id: str, c: TVal) -> Verdict {
+    if id == "CKV_AWS_171" {
+        let .Some(raw) = member(c, "configuration") else { return .Skip }
+        return pass_if(mentions(raw, "SSE-KMS"))
+    }
+    let .Some(config) = document_at(c, "configuration") else { return .Skip }
+    if !has_members(config) { return .Skip }
+    if id == "CKV_AWS_351" {
+        return pass_if(found(config, ["EncryptionConfiguration", "EnableInTransitEncryption"]))
+    }
+    let .Some(encryption) = member(config, "EncryptionConfiguration") else { return .Fail }
+    let at_rest = if member(encryption, "EnableAtRestEncryption") is .Some(v) {
+        if v is .Bool(b) { b } else { false }
+    } else {
+        false
+    }
+    if !at_rest { return .Fail }
+    let path: Vec<str> = ["AtRestEncryptionConfiguration", "LocalDiskEncryptionConfiguration"]
+    if id == "CKV_AWS_350" { path.push("EnableEbsEncryption") }
+    pass_if(found(encryption, path))
+}
+
+/// The `inputs` of a Session Manager document; `.None` when they cannot be read here.
+priv fn session_document(id: str, c: TVal) -> Verdict {
+    if !attr_is(c, "document_type", "Session") { return .Skip }
+    let .Some(content) = member(c, "content") else { return .Skip }
+    let format = member(c, "document_format") ?? TVal.Str("JSON")
+    // checkov reads YAML documents too; this scanner does not.
+    if equals(format, "YAML") && content is .Str(_) { return .Skip }
+    let inputs: TVal = if document_at(c, "content") is .Some(doc) {
+        member(doc, "inputs") ?? TVal.Null
+    } else {
+        TVal.Null
+    }
+    if id == "CKV_AWS_112" {
+        if truthy(inputs) && !truthy(member(inputs, "kmsKeyId") ?? TVal.Null) { return .Fail }
+        return .Pass
+    }
+    if !truthy(inputs) { return .Skip }
+    let bucket = truthy(member(inputs, "s3BucketName") ?? TVal.Null)
+        && truthy(member(inputs, "s3EncryptionEnabled") ?? TVal.Null)
+    let group = truthy(member(inputs, "cloudWatchLogGroupName") ?? TVal.Null)
+        && truthy(member(inputs, "cloudWatchEncryptionEnabled") ?? TVal.Null)
+    pass_if(bucket || group)
+}
+
+/// Whether the blocks of `name` are anything but one empty block.
+priv fn has_rules(c: TVal, name: str) -> bool {
+    if !has(c, name) { return false }
+    let all = each(c, name)
+    !(all.len() == 1 && all[0] is .Obj(_) && !has_members(all[0]))
+}
+
+/// An `action`-like block inside a rule that is present and not empty.
+priv fn acts(rule: TVal, name: str) -> bool { has_rules(rule, name) }
+
+priv fn waf_actions(c: TVal) -> Verdict {
+    let name = if set_and_true(c, "rule") || each(c, "rule").len() > 0 {
+        "rule"
+    } else if each(c, "rules").len() > 0 {
+        "rules"
+    } else if each(c, "activated_rule").len() > 0 {
+        "activated_rule"
+    } else {
+        return .Skip
+    }
+    for rule in each(c, name) {
+        if acts(rule, "action") || acts(rule, "override_action") { continue }
+        let managed = false
+        for statement in each(rule, "statement") {
+            if has(statement, "managed_rule_group_statement") { managed = true }
+        }
+        if !managed { return .Fail }
+    }
+    .Pass
+}
+
+priv fn log4j(c: TVal) -> Verdict {
+    for rule in each(c, "rule") {
+        let .Some(statement) = get0(rule, "statement") else { continue }
+        if !(statement is .Obj(_)) { return .Skip }
+        let .Some(group) = get0(statement, "managed_rule_group_statement") else { continue }
+        if !attr_is(group, "name", "AWSManagedRulesKnownBadInputsRuleSet") { continue }
+        for excluded in each(group, "excluded_rule") {
+            if attr_is(excluded, "name", "Log4JRCE") { return .Fail }
+        }
+        let .Some(action) = get0(rule, "override_action") else { return .Skip }
+        let .Some(none) = get0(action, "none") else { return .Fail }
+        return pass_if(none is .Obj(_))
+    }
+    .Fail
+}
+
+/// ASCII lower case.
+pub fn lower_case(s: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        out.push(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    try { std.text.from_utf8(out)? } catch { _ => s.clone() }
+}
+
+pub fn run_policies(id: str, c: TVal) -> Option<Verdict> {
+    let out: Verdict = match id {
+        "CKV_AWS_32" | "CKV_AWS_168" | "CKV_AWS_169" => open_policy(c),
+        "CKV_AWS_33" => wildcard_principal(c),
+        "CKV_AWS_62" => admin_statement(c),
+        "CKV_AWS_63" => star_action(c),
+        "CKV_AWS_70" => bucket_any_principal(c),
+        "CKV_AWS_93" => policy_lockout(c),
+        "CKV_AWS_112" | "CKV_AWS_113" => session_document(id, c),
+        "CKV_AWS_167" => glacier_policy(c),
+        "CKV_AWS_171" | "CKV_AWS_349" | "CKV_AWS_350" | "CKV_AWS_351" => emr_configuration(id, c),
+        "CKV_AWS_175" => pass_if(has_rules(c, "rules") || has_rules(c, "rule")),
+        "CKV_AWS_192" => log4j(c),
+        "CKV_AWS_210" => privileged_job(c),
+        "CKV_AWS_334" | "CKV_AWS_335" | "CKV_AWS_336" => container_check(id, c),
+        "CKV_AWS_342" => waf_actions(c),
+        "CKV_AWS_385" => cross_account_topic(c),
+        _ => return .None,
+    }
+    .Some(out)
+}

@@ -320,3 +320,9 @@ pub fn absolute(path: str) -> str needs { std.sys.Env } {
     }
     "/${std.text.join(parts, "/")}"
 }
+
+/// Python's `re.match`: the pattern at the start of `text`.
+pub fn regex_match(pattern: str, text: str) -> bool {
+    if compile("^(${pattern})") is .Some(code) { return search(code, text) }
+    false
+}

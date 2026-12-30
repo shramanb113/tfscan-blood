@@ -588,7 +588,7 @@ priv fn classic_listeners(c: TVal) -> Verdict {
     for listener in each(c, "listener") {
         let .Some(v) = get0(listener, "instance_protocol") else { continue }
         let .Some(s) = text_value(v) else { return .Skip }
-        let protocol = lower(s)
+        let protocol = lower_case(s)
         if protocol == "http" || protocol == "tcp" { return .Fail }
         if (protocol == "https" || protocol == "ssl") && !has(listener, "ssl_certificate_id") { return .Fail }
     }
@@ -609,7 +609,7 @@ priv fn aurora_patch(c: TVal) -> Verdict {
 priv fn common_username(c: TVal) -> Verdict {
     if !attr_in(c, "master_username", ["awsuser", "administrator", "admin"]) { return .Pass }
     let .Some(public) = get0(c, "publicly_accessible") else { return .Fail }
-    pass_if(lower(text_of(public)) != "true")
+    pass_if(lower_case(text_of(public)) != "true")
 }
 
 priv fn access_point(c: TVal) -> Verdict {
@@ -697,14 +697,4 @@ pub fn run_blocks(id: str, c: TVal) -> Option<Verdict> {
         _ => return .None,
     }
     .Some(out)
-}
-
-/// ASCII lower case.
-priv fn lower(s: str) -> str {
-    let out: Vec<u8> = []
-    for i in 0u64..s.len() {
-        let c = s.byte(i)
-        out.push(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
-    }
-    try { std.text.from_utf8(out)? } catch { _ => s.clone() }
 }

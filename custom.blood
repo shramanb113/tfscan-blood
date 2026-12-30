@@ -102,7 +102,7 @@ priv fn account(principal: str) -> bool {
 }
 
 /// checkov's `extract_policy_dict`; JSON text is also an HCL expression.
-priv fn policy_of(v: TVal, fns: Map<str, hcl.Func>) -> Option<TVal> {
+pub fn policy_of(v: TVal, fns: Map<str, hcl.Func>) -> Option<TVal> {
     match v {
         .Obj(_) => .Some(v.clone()),
         .Str(s) => {
@@ -182,7 +182,7 @@ priv fn public_assume(conf: TVal) -> Verdict {
 }
 
 /// The `policy` attribute when it is a document rather than text.
-priv fn document(conf: TVal) -> Option<TVal> {
+pub fn document(conf: TVal) -> Option<TVal> {
     let .Some(policy) = member(conf, "policy") else { return .None }
     if policy is .Obj(_) { return .Some(policy) }
     let fns: Map<str, hcl.Func> = Map.new<str, hcl.Func>()
