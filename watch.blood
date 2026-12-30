@@ -85,11 +85,12 @@ priv fn failing(lines: Vec<str>) -> u64 {
 }
 
 /// Runs until interrupted.
-pub fn watch(root: str, selected: Vec<str>)
-needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+pub fn watch(a: Args, selected: Vec<str>)
+needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let root: str = a.dir.clone()
     let seen = snapshot(root)?
     let started = std.sys.Clock.now()
-    let first = scan(root, selected)?
+    let first = scan(a, selected)?
     let took = (std.sys.Clock.now() - started) / 1_000_000
     for failure in first.failed {
         std.sys.Stdio.eprintln("tfscan: parse failed: ${failure}")
@@ -114,7 +115,7 @@ needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
             let settled = snapshot(root)?
             if settled != next { continue }
             let begin = std.sys.Clock.now()
-            let result = scan(root, selected)?
+            let result = scan(a, selected)?
             let ms = (std.sys.Clock.now() - begin) / 1_000_000
             for failure in result.failed {
                 std.sys.Stdio.eprintln("tfscan: parse failed, keeping earlier results: ${failure}")

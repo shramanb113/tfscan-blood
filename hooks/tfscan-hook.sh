@@ -13,13 +13,14 @@ done
 
 . "$(dirname "${BASH_SOURCE[0]}")/fetch.sh"
 bin=$(tfscan_binary)
+lines_flags "$bin"
 
 out=$(mktemp)
 err=$(mktemp)
 trap 'rm -f "$out" "$err"' EXIT
 
 status=0
-"$bin" -d . ${checks[@]+"${checks[@]}"} >"$out" 2>"$err" || status=$?
+"$bin" -d . ${format[@]+"${format[@]}"} ${checks[@]+"${checks[@]}"} >"$out" 2>"$err" || status=$?
 # 0: clean, 1: findings, anything else: the scan itself failed.
 if [ "$status" -gt 1 ]; then
     cat "$err" >&2

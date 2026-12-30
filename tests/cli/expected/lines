@@ -1,0 +1,6 @@
+CKV_AWS_27 FAILED legacy/main.tf aws_sqs_queue.old
+CKV_AWS_27 FAILED main.tf aws_sqs_queue.open
+CKV_AWS_27 PASSED modules/queue/main.tf module.queue.aws_sqs_queue.inner
+CKV_AWS_27 SKIPPED main.tf aws_sqs_queue.accepted
+CKV_AWS_338 FAILED main.tf aws_cloudwatch_log_group.short
+exit 1

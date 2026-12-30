@@ -6,6 +6,9 @@ pub struct Parsed {
     pub rel: str,
     pub body: hcl.Body,
     pub skips: Vec<SkipComment>,
+    pub source: str,
+    /// Excluded by `--skip-path`: not scanned on its own, though a module call still loads it.
+    pub excluded: bool,
 }
 
 pub struct Project {
@@ -16,6 +19,8 @@ pub struct Project {
     pub failed: Vec<str>,
     /// `.tf.json` files, which checkov scans apart from the Terraform modules.
     pub json: Vec<u64>,
+    /// Files were named one by one (`-f`): no module resolution and no `.tfvars`.
+    pub flat: bool,
 }
 
 pub struct Res {
@@ -24,8 +29,13 @@ pub struct Res {
     pub address: str,
     pub file: str,
     pub conf: TVal,
-    /// Check ids suppressed by skip comments.
-    pub skipped: Vec<str>,
+    /// Skip comments that apply to this block.
+    pub skipped: Vec<SkipComment>,
+    pub file_id: u64,
+    pub first: u64,
+    pub last: u64,
+    /// The `module` block this came through: file, first and last line.
+    pub caller: Option<(u64, u64, u64)>,
 }
 
 priv fn parent_of(rel: str) -> str {
@@ -50,56 +60,103 @@ priv fn add_to(mut table: Map<str, Vec<u64>>, key: str, id: u64) {
     table.insert(key.clone(), ids)
 }
 
-pub fn load(root: str) -> Project needs { std.sys.Fs } fails { std.sys.IoError } {
-    let p = Project {
+priv fn empty_project(flat: bool) -> Project {
+    Project {
         files: [],
         dirs: Map.new<str, Vec<u64>>(),
         tfvars: Map.new<str, Vec<u64>>(),
         failed: [],
         json: [],
+        flat,
     }
+}
+
+/// Read and parse one input file, recording it under `rel`.
+priv fn add_file(mut p: Project, full: str, rel: str, excluded: bool) needs { std.sys.Fs } {
+    let is_json = full.ends_with(".tf.json")
+    let is_tf = is_json || full.ends_with(".tf")
+    let source: str = try {
+        std.sys.Fs.read_text(full)?
+    } catch {
+        std.sys.IoError { .. } => {
+            p.failed.push("${rel}: unreadable")
+            return
+        },
+        std.Malformed { .. } => {
+            p.failed.push("${rel}: not UTF-8")
+            return
+        },
+    }
+    let body: hcl.Body = try {
+        if is_json { hcl.parse_json(source)? } else { hcl.parse(source)? }
+    } catch {
+        pe => {
+            p.failed.push("${rel}: ${pe}")
+            return
+        },
+    }
+    let id = p.files.len()
+    let dir: str = parent_of(rel).clone()
+    let skips = collect_skips(source)
+    p.files.push(Parsed { rel: rel.clone(), body, skips, source, excluded })
+    if is_json {
+        if !excluded { p.json.push(id) }
+    } else if is_tf {
+        add_to(mut p.dirs, dir, id)
+    } else if !excluded {
+        add_to(mut p.tfvars, dir, id)
+    }
+}
+
+pub fn load(root: str, skip_paths: Vec<str>) -> Project
+needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let p = empty_project(false)
+    let base = absolute(root)
     let entries = std.fs_ops.walk_dir(root)?
     for entry in entries {
         if entry.is_dir { continue }
         let full: str = entry.path.clone()
-        let is_json = full.ends_with(".tf.json")
-        let is_tf = is_json || full.ends_with(".tf")
+        let is_tf = full.ends_with(".tf.json") || full.ends_with(".tf")
         let is_vars = full.ends_with("terraform.tfvars") || full.ends_with(".auto.tfvars")
         if !is_tf && !is_vars { continue }
         let start: u64 = if full.starts_with(root) { root.len() } else { 0 }
         let tail: str = full[start..].clone()
         let rel: str = if tail.starts_with("/") { tail[1..].clone() } else { tail }
         if hidden(rel) { continue }
-        let source: str = try {
-            std.sys.Fs.read_text(full)?
-        } catch {
-            std.sys.IoError { .. } => {
-                p.failed.push("${rel}: unreadable")
-                continue
-            },
-            std.Malformed { .. } => {
-                p.failed.push("${rel}: not UTF-8")
-                continue
-            },
+        add_file(mut p, full, rel, path_skipped(skip_paths, base, rel))
+    }
+    p
+}
+
+/// The directory part of an absolute path.
+priv fn directory_of(path: str) -> str {
+    let dir = parent_of(path)
+    if dir.is_empty() { "/" } else { dir }
+}
+
+/// Only the named files (`-f`); their paths are reported relative to the deepest directory
+/// holding them all.
+pub fn load_files(paths: Vec<str>) -> Project needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let full: Vec<str> = []
+    for path in paths { full.push(absolute(path)) }
+    full.sort()
+    let common: str = directory_of(full[0])
+    for path in full {
+        while common != "/" && !path.starts_with("${common}/") {
+            common = directory_of(common)
         }
-        let body: hcl.Body = try {
-            if is_json { hcl.parse_json(source)? } else { hcl.parse(source)? }
-        } catch {
-            pe => {
-                p.failed.push("${rel}: ${pe}")
-                continue
-            },
-        }
-        let id = p.files.len()
-        let dir: str = parent_of(rel).clone()
-        p.files.push(Parsed { rel: rel.clone(), body, skips: collect_skips(source) })
-        if is_json {
-            p.json.push(id)
-        } else if is_tf {
-            add_to(mut p.dirs, dir, id)
-        } else {
-            add_to(mut p.tfvars, dir, id)
-        }
+    }
+    let p = empty_project(true)
+    let seen: str = ""
+    for path in full {
+        if path == seen { continue }
+        seen = path.clone()
+        // A file that does not exist is an error, not an empty scan.
+        let _ = std.sys.Fs.stat(path)?
+        if !(path.ends_with(".tf") || path.ends_with(".tf.json")) { continue }
+        let start: u64 = if common == "/" { 1 } else { common.len() + 1 }
+        let rel: str = path[start..].clone()
+        add_file(mut p, path, rel, false)
     }
     p
 }
@@ -353,6 +410,7 @@ pub fn called_dirs(p: Project) -> Map<str, bool> {
         let dir: str = keys[k].clone()
         let ids: Vec<u64> = p.dirs.get_cloned(dir) ?? []
         for id in ids {
+            if p.files[id].excluded || p.flat { continue }
             for item in p.files[id].body.items {
                 if item is .Block(b) {
                     if b.block_type != "module" { continue }
@@ -399,7 +457,10 @@ priv fn apply_tfvars(p: Project, dir: str, mut ctx: Ctx, fns: Map<str, hcl.Func>
     for id in ids {
         for item in p.files[id].body.items {
             if item is .Attribute(a) {
-                ctx.vars.insert(a.name.clone(), eval(a.expr, empty, fns))
+                // A value for a variable nobody declares is not applied.
+                if ctx.ranks.contains_str("var.${a.name}") {
+                    ctx.vars.insert(a.name.clone(), eval(a.expr, empty, fns))
+                }
             }
         }
     }
@@ -483,10 +544,10 @@ priv fn needs_module(e: hcl.Expr, ctx: Ctx) -> bool {
 /// Run one `module` block: returns the value `module.<name>` takes in the caller.
 priv fn call_module(
     p: Project, dir: str, b: hcl.Block, ctx: Ctx, prefix: str, depth: u64, emit: bool,
-    inherited: Vec<str>, mut out: Vec<Res>, fns: Map<str, hcl.Func>,
+    inherited: Vec<SkipComment>, caller: Option<(u64, u64, u64)>, mut out: Vec<Res>, fns: Map<str, hcl.Func>,
 ) -> Option<TVal> {
     let .Some(src) = module_source(b) else { return .None }
-    if !is_local_source(src) || depth >= 4 { return .None }
+    if p.flat || !is_local_source(src) || depth >= 4 { return .None }
     let .Some(target) = join_dir(dir, src) else { return .None }
     if target == dir || !p.dirs.contains_str(target) { return .None }
     let name = label(b, 0)
@@ -502,7 +563,7 @@ priv fn call_module(
             }
         }
         let address = "${prefix}module.${name}${inst.suffix}."
-        let outputs = instantiate(p, target, address, args, depth + 1, emit, inherited, mut out, fns)
+        let outputs = instantiate(p, target, address, args, depth + 1, emit, inherited, caller, mut out, fns)
         if inst.suffix == "" {
             single = .Some(TVal.Obj(outputs))
         } else {
@@ -541,7 +602,7 @@ pub fn json_resources(p: Project, mut out: Vec<Res>, fns: Map<str, hcl.Func>) {
             if item is .Block(b) {
                 if b.block_type != "resource" { continue }
                 let rname = label(b, 1)
-                let skipped: Vec<str> = []
+                let skipped: Vec<SkipComment> = []
                 out.push(Res {
                     kind: "resource",
                     rtype: label(b, 0),
@@ -549,6 +610,10 @@ pub fn json_resources(p: Project, mut out: Vec<Res>, fns: Map<str, hcl.Func>) {
                     file: p.files[id].rel.clone(),
                     conf: render_body(b.body, empty, fns),
                     skipped,
+                    file_id: id,
+                    first: b.span.start.line,
+                    last: b.span.end.line,
+                    caller: .None,
                 })
             }
         }
@@ -558,9 +623,13 @@ pub fn json_resources(p: Project, mut out: Vec<Res>, fns: Map<str, hcl.Func>) {
 /// Evaluate the module in `dir`, appending its resources when `emit`, and return its outputs.
 pub fn instantiate(
     p: Project, dir: str, prefix: str, args: Map<str, TVal>, depth: u64, emit: bool,
-    inherited: Vec<str>, mut out: Vec<Res>, fns: Map<str, hcl.Func>,
+    inherited: Vec<SkipComment>, caller: Option<(u64, u64, u64)>, mut out: Vec<Res>, fns: Map<str, hcl.Func>,
 ) -> Map<str, TVal> {
-    let ids: Vec<u64> = p.dirs.get_cloned(dir) ?? []
+    let ids: Vec<u64> = []
+    let all: Vec<u64> = p.dirs.get_cloned(dir) ?? []
+    for id in all {
+        if depth > 0 || !p.files[id].excluded { ids.push(id) }
+    }
     let ctx = Ctx.new()
     declare_variables(p, ids, args, mut ctx, fns)
     if depth == 0 { apply_tfvars(p, dir, mut ctx, fns) }
@@ -573,7 +642,7 @@ pub fn instantiate(
             for item in p.files[id].body.items {
                 if item is .Block(b) {
                     if b.block_type != "module" { continue }
-                    let value = call_module(p, dir, b, ctx, prefix, depth, false, inherited, mut out, fns)
+                    let value = call_module(p, dir, b, ctx, prefix, depth, false, inherited, caller, mut out, fns)
                     if value is .Some(v) {
                         ctx.modules.insert(label(b, 0), v.clone())
                         changed = true
@@ -595,13 +664,14 @@ pub fn instantiate(
                     }
                 } else if emit && b.block_type == "module" {
                     // A module block's suppressions reach the resources beneath it.
-                    let below: Vec<str> = inherited.clone()
+                    let below: Vec<SkipComment> = inherited.clone()
                     skips_within(p.files[id].skips, b.span.start.line, b.span.end.line, mut below)
-                    let _ = call_module(p, dir, b, ctx, prefix, depth, true, below, mut out, fns)
+                    let here = (id, b.span.start.line, b.span.end.line)
+                    let _ = call_module(p, dir, b, ctx, prefix, depth, true, below, .Some(here), mut out, fns)
                 } else if emit && (b.block_type == "resource" || b.block_type == "data") {
                     let rtype = label(b, 0)
                     let rname = label(b, 1)
-                    let own: Vec<str> = []
+                    let own: Vec<SkipComment> = []
                     skips_within(p.files[id].skips, b.span.start.line, b.span.end.line, mut own)
                     if b.block_type == "resource" {
                         for x in inherited { own.push(x.clone()) }
@@ -616,6 +686,10 @@ pub fn instantiate(
                             file: p.files[id].rel.clone(),
                             conf: render_data(b.body, ctx, fns),
                             skipped: own.clone(),
+                            file_id: id,
+                            first: b.span.start.line,
+                            last: b.span.end.line,
+                            caller,
                         })
                         continue
                     }
@@ -627,6 +701,10 @@ pub fn instantiate(
                             file: p.files[id].rel.clone(),
                             conf: render_body(b.body, inst.ctx, fns),
                             skipped: own.clone(),
+                            file_id: id,
+                            first: b.span.start.line,
+                            last: b.span.end.line,
+                            caller,
                         })
                     }
                 }

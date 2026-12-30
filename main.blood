@@ -3,32 +3,81 @@ namespace tfscan
 
 pub struct Args {
     pub dir: str,
+    pub files: Vec<str>,
     pub checks: Vec<str>,
+    pub skip_checks: Vec<str>,
+    pub skip_paths: Vec<str>,
+    pub soft_fail: bool,
+    /// Print one `ID VERDICT file resource` line per result instead of the report.
+    pub plain: bool,
     pub parse_only: bool,
     pub list: bool,
     pub watch: bool,
 }
 
-priv const USAGE: str = "usage: tfscan -d <dir> [--check ID,ID,...] [--parse-only | --watch]"
+priv const USAGE: str = """
+usage: tfscan (-d <dir> | -f <file>...) [options]
+  -d, --directory <dir>     scan a directory tree
+  -f, --file <file>...      scan these files only (repeatable; no module resolution)
+  --check <ID,ID>           run only these checks (repeatable)
+  --skip-check <ID,ID>      leave these checks out; `*` and `?` match (repeatable)
+  --skip-path <pattern>     leave out paths matching a regular expression (repeatable; not with -f)
+  --soft-fail               exit 0 even when checks fail
+  -o, --output <cli|lines>  cli: checkov-style report (default); lines: one result per line
+  --watch                   rescan on change and print what changed
+  --list                    print the implemented check ids
+  --parse-only              only parse the files
+"""
+
+priv fn split_ids(word: str, mut into: Vec<str>) {
+    for id in word.split(",") {
+        if !id.is_empty() { into.push(id.clone()) }
+    }
+}
 
 priv fn parse_args() -> Option<Args> needs { std.sys.Env } {
     let argv = std.os.args()
-    let out = Args { dir: "", checks: [], parse_only: false, list: false, watch: false }
-    if argv.len() == 1 && argv[0] == "--list" {
-        out.list = true
-        return .Some(out)
+    let out = Args {
+        dir: "", files: [], checks: [], skip_checks: [], skip_paths: [],
+        soft_fail: false, plain: false, parse_only: false, list: false, watch: false,
     }
     let i: u64 = 0
     while i < argv.len() {
         let word: str = argv[i].clone()
-        if (word == "-d" || word == "--directory") && i + 1 < argv.len() {
+        let has_value = i + 1 < argv.len()
+        if (word == "-d" || word == "--directory") && has_value {
             out.dir = argv[i + 1].clone()
             i += 2
-        } else if word == "--check" && i + 1 < argv.len() {
-            for id in argv[i + 1].split(",") {
-                if !id.is_empty() { out.checks.push(id.clone()) }
+        } else if (word == "-f" || word == "--file") && has_value {
+            i += 1
+            while i < argv.len() && !argv[i].starts_with("-") {
+                out.files.push(argv[i].clone())
+                i += 1
+            }
+        } else if word == "--check" && has_value {
+            split_ids(argv[i + 1], mut out.checks)
+            i += 2
+        } else if word == "--skip-check" && has_value {
+            split_ids(argv[i + 1], mut out.skip_checks)
+            i += 2
+        } else if word == "--skip-path" && has_value {
+            out.skip_paths.push(argv[i + 1].clone())
+            i += 2
+        } else if (word == "-o" || word == "--output") && has_value {
+            if argv[i + 1] == "lines" {
+                out.plain = true
+            } else if argv[i + 1] == "cli" {
+                out.plain = false
+            } else {
+                return .None
             }
             i += 2
+        } else if word == "--soft-fail" {
+            out.soft_fail = true
+            i += 1
+        } else if word == "--list" {
+            out.list = true
+            i += 1
         } else if word == "--parse-only" {
             out.parse_only = true
             i += 1
@@ -39,18 +88,28 @@ priv fn parse_args() -> Option<Args> needs { std.sys.Env } {
             return .None
         }
     }
-    if out.dir.is_empty() || (out.watch && out.parse_only) { return .None }
+    if out.list { return .Some(out) }
+    let named = out.files.len() > 0
+    if out.dir.is_empty() != named || (out.watch && (out.parse_only || named)) { return .None }
     .Some(out)
 }
 
-/// The outcome of one scan: sorted distinct result lines and the files that did not parse.
+/// The outcome of one scan: sorted distinct result lines, what the report shows for each line,
+/// and the loaded project.
 priv struct Scan {
     lines: Vec<str>,
+    findings: Vec<Finding>,
     failed: Vec<str>,
+    project: Project,
 }
 
-priv fn scan(dir: str, selected: Vec<str>) -> Scan needs { std.sys.Fs } fails { std.sys.IoError } {
-    let project = load(dir)?
+priv fn load_target(a: Args) -> Project needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    if a.files.len() > 0 { return load_files(a.files)? }
+    load(a.dir, a.skip_paths)?
+}
+
+priv fn scan(a: Args, selected: Vec<str>) -> Scan needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let project = load_target(a)?
     let fns = hcl.std_functions()
     let called = called_dirs(project)
     let resources: Vec<Res> = []
@@ -59,34 +118,50 @@ priv fn scan(dir: str, selected: Vec<str>) -> Scan needs { std.sys.Fs } fails { 
         let sub: str = keys[i].clone()
         if called.contains_str(sub) { continue }
         let args: Map<str, TVal> = Map.new<str, TVal>()
-        let inherited: Vec<str> = []
-        let _ = instantiate(project, sub, "", args, 0, true, inherited, mut resources, fns)
+        let inherited: Vec<SkipComment> = []
+        let _ = instantiate(project, sub, "", args, 0, true, inherited, .None, mut resources, fns)
     }
 
     json_resources(project, mut resources, fns)
 
     let lines: Vec<str> = []
+    let found: Vec<Finding> = []
+    let by_line: Map<str, u64> = Map.new<str, u64>()
     for res in resources {
         for id in selected {
-            if res.skipped.contains(id) {
-                if applies(id, res) { lines.push("${id} SKIPPED ${res.file} ${res.address}") }
-                continue
+            let verdict: str = ""
+            let note: str = ""
+            if suppression(res.skipped, id) is .Some(reason) {
+                if !applies(id, res) { continue }
+                verdict = "SKIPPED"
+                note = reason.clone()
+            } else {
+                match run_check(id, res) {
+                    .Skip => continue,
+                    .Pass => { verdict = "PASSED" },
+                    .Fail => { verdict = "FAILED" },
+                }
             }
-            let verdict = run_check(id, res)
-            match verdict {
-                .Skip => {},
-                .Pass => lines.push("${id} PASSED ${res.file} ${res.address}"),
-                .Fail => lines.push("${id} FAILED ${res.file} ${res.address}"),
-            }
+            let line = "${id} ${verdict} ${res.file} ${res.address}"
+            // checkov's report holds one record per distinct result, however many callers
+            // produced it.
+            if by_line.contains_str(line) { continue }
+            by_line.insert(line.clone(), found.len())
+            lines.push(line)
+            found.push(Finding {
+                id: id.clone(), verdict, address: res.address.clone(), file_id: res.file_id,
+                first: res.first, last: res.last, caller: res.caller, note,
+            })
         }
     }
     lines.sort()
-    // checkov's report holds one record per distinct result, however many callers produced it.
-    let unique: Vec<str> = []
+    let findings: Vec<Finding> = []
     for line in lines {
-        if unique.len() == 0 || unique[unique.len() - 1] != line { unique.push(line.clone()) }
+        let at = by_line.get_cloned(line) ?? 0
+        findings.push(found[at].clone())
     }
-    Scan { lines: unique, failed: project.failed.clone() }
+    let failed: Vec<str> = project.failed.clone()
+    Scan { lines, findings, failed, project }
 }
 
 priv fn emit(lines: Vec<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -98,15 +173,37 @@ priv fn emit(lines: Vec<str>) needs { std.sys.Stdio } fails { std.sys.IoError } 
     std.sys.Stdio.write_out(text.view_of())?
 }
 
-/// Scan and print one line per result; returns the process exit code.
-priv fn run(a: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+/// The checks to run: `--check` (all by default) without `--skip-check`.
+priv fn selection(a: Args) -> Option<Vec<str>> needs { std.sys.Stdio } {
+    let known = check_ids()
+    for id in a.checks {
+        if !known.contains(id) {
+            std.sys.Stdio.eprintln("tfscan: check not implemented: ${id}")
+            return .None
+        }
+        // As in checkov, only an id named outright on both sides is an error.
+        if a.skip_checks.contains(id) {
+            std.sys.Stdio.eprintln("tfscan: ${id} is in both --check and --skip-check")
+            return .None
+        }
+    }
+    let wanted: Vec<str> = if a.checks.len() > 0 { a.checks.clone() } else { check_ids() }
+    let out: Vec<str> = []
+    for id in wanted {
+        if !matches_any(a.skip_checks, id) { out.push(id.clone()) }
+    }
+    .Some(out)
+}
+
+/// Scan and print the results; returns the process exit code.
+priv fn run(a: Args) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
     if a.list {
         let ids = std.text.join(check_ids(), "\n")
         std.sys.Stdio.write_out(ids)?
         return 0
     }
     if a.parse_only {
-        let project = load(a.dir)?
+        let project = load_target(a)?
         for failure in project.failed {
             std.sys.Stdio.eprintln("tfscan: parse failed: ${failure}")
         }
@@ -114,25 +211,24 @@ priv fn run(a: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fa
         std.sys.Stdio.write_out(summary)?
         return 0
     }
-    let selected: Vec<str> = if a.checks.len() > 0 { a.checks.clone() } else { check_ids() }
-    let known = check_ids()
-    for id in selected {
-        if !known.contains(id) {
-            std.sys.Stdio.eprintln("tfscan: check not implemented: ${id}")
-            return 2
-        }
-    }
+    let .Some(selected) = selection(a) else { return 2 }
     if a.watch {
-        watch(a.dir, selected)?
+        watch(a, selected)?
         return 0
     }
-    let result = scan(a.dir, selected)?
+    let result = scan(a, selected)?
     for failure in result.failed {
         std.sys.Stdio.eprintln("tfscan: parse failed: ${failure}")
     }
-    emit(result.lines)?
-    for line in result.lines {
-        if line.contains(" FAILED ") { return 1 }
+    if a.plain {
+        emit(result.lines)?
+    } else {
+        let text = render(result.findings, result.project)
+        std.sys.Stdio.write_out(text.view_of())?
+    }
+    if a.soft_fail { return 0 }
+    for f in result.findings {
+        if f.verdict == "FAILED" { return 1 }
     }
     0
 }

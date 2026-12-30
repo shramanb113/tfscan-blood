@@ -10,12 +10,13 @@ if [ -n "${INPUT_CHECKS:-}" ]; then
 fi
 
 bin=$(tfscan_binary)
+lines_flags "$bin"
 out=$(mktemp)
 err=$(mktemp)
 trap 'rm -f "$out" "$err"' EXIT
 
 status=0
-"$bin" -d "$dir" ${checks[@]+"${checks[@]}"} >"$out" 2>"$err" || status=$?
+"$bin" -d "$dir" ${format[@]+"${format[@]}"} ${checks[@]+"${checks[@]}"} >"$out" 2>"$err" || status=$?
 
 # File names come from the repository being scanned, so escape them for workflow commands.
 escape() {

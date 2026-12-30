@@ -40,7 +40,7 @@ def main():
     ap.add_argument("--show", type=int, default=40)
     args = ap.parse_args()
 
-    cmd = [args.tfscan, "-d", args.directory]
+    cmd = [args.tfscan, "-d", args.directory, "-o", "lines"]
     if args.check:
         cmd += ["--check", args.check]
     ours_run = subprocess.run(cmd, capture_output=True, text=True)

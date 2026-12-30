@@ -1,4 +1,13 @@
 # Sourced by the pre-commit hook and the GitHub Action.
+# lines_flags sets `format` to what makes this binary print one result per line: releases up to
+# v0.1.0 always do and reject `-o`, later builds print a report unless asked.
+lines_flags() {
+    format=()
+    if "$1" --list -o lines >/dev/null 2>&1; then
+        format=(-o lines)
+    fi
+}
+
 # tfscan_binary prints the path of the scanner: TFSCAN_BIN if set, otherwise the released Linux
 # binary, downloaded once and checked against its SHA-256.
 tfscan_binary() (

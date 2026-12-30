@@ -1,0 +1,322 @@
+/// `--skip-check` wildcards and `--skip-path` patterns.
+/// Follows checkov 3.4.20 (Apache-2.0, see NOTICE): runner_filter.py (`check_matches`, shell
+/// wildcards) and common/runners/base_runner.py (`filter_ignored_paths`).
+namespace tfscan
+
+/// Python's `fnmatch` for check ids: `*` and `?`.
+pub fn wildcard(pattern: str, text: str) -> bool {
+    let p: u64 = 0
+    let t: u64 = 0
+    let star: u64 = 0
+    let resume: u64 = 0
+    let starred = false
+    while t < text.len() {
+        if p < pattern.len() && pattern.byte(p) == '*' {
+            starred = true
+            star = p
+            resume = t
+            p += 1
+        } else if p < pattern.len() && (pattern.byte(p) == '?' || pattern.byte(p) == text.byte(t)) {
+            p += 1
+            t += 1
+        } else if starred {
+            p = star + 1
+            resume += 1
+            t = resume
+        } else {
+            return false
+        }
+    }
+    while p < pattern.len() && pattern.byte(p) == '*' { p += 1 }
+    p == pattern.len()
+}
+
+pub fn matches_any(patterns: Vec<str>, id: str) -> bool {
+    for pattern in patterns {
+        if wildcard(pattern, id) { return true }
+    }
+    false
+}
+
+/// One instruction of a compiled pattern (a Thompson/Pike virtual machine).
+priv enum Op {
+    Byte(u8)
+    Any
+    /// Ranges, and whether the class is negated.
+    Class(Vec<(u8, u8)>, bool)
+    Start
+    End
+    Jump(u64)
+    Split(u64, u64)
+    Match
+}
+
+priv struct Parser {
+    pattern: str,
+    at: u64,
+    /// Cleared on syntax this matcher does not have.
+    ok: bool,
+}
+
+priv fn escape_class(c: u8) -> Option<Vec<(u8, u8)>> {
+    let out: Vec<(u8, u8)> = []
+    if c == 'd' || c == 'D' {
+        out.push(('0', '9'))
+    } else if c == 'w' || c == 'W' {
+        out.push(('0', '9'))
+        out.push(('a', 'z'))
+        out.push(('A', 'Z'))
+        out.push(('_', '_'))
+    } else if c == 's' || c == 'S' {
+        out.push((9, 13))
+        out.push((' ', ' '))
+    } else {
+        return .None
+    }
+    .Some(out)
+}
+
+priv fn alnum(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+priv fn parse_class(mut ps: Parser) -> Op {
+    let ranges: Vec<(u8, u8)> = []
+    let negated = false
+    if ps.at < ps.pattern.len() && ps.pattern.byte(ps.at) == '^' {
+        negated = true
+        ps.at += 1
+    }
+    let first = true
+    while ps.at < ps.pattern.len() {
+        let c = ps.pattern.byte(ps.at)
+        if c == ']' && !first {
+            ps.at += 1
+            return Op.Class(ranges, negated)
+        }
+        first = false
+        if c == '\\' && ps.at + 1 < ps.pattern.len() {
+            c = ps.pattern.byte(ps.at + 1)
+            ps.at += 1
+            if alnum(c) { ps.ok = false }
+        }
+        ps.at += 1
+        if ps.at + 1 < ps.pattern.len() && ps.pattern.byte(ps.at) == '-' && ps.pattern.byte(ps.at + 1) != ']' {
+            ranges.push((c, ps.pattern.byte(ps.at + 1)))
+            ps.at += 2
+        } else {
+            ranges.push((c, c))
+        }
+    }
+    ps.ok = false
+    Op.Class(ranges, negated)
+}
+
+/// Append `from`, moving its jump targets by `shift`.
+priv fn append(mut code: Vec<Op>, from: Vec<Op>, shift: u64) {
+    for op in from {
+        match op {
+            .Jump(to) => code.push(Op.Jump(to + shift)),
+            .Split(a, b) => code.push(Op.Split(a + shift, b + shift)),
+            _ => code.push(op.clone()),
+        }
+    }
+}
+
+/// One atom and its repetition, compiled with jump targets relative to its own start.
+priv fn parse_piece(mut ps: Parser) -> Vec<Op> {
+    let atom: Vec<Op> = []
+    let c = ps.pattern.byte(ps.at)
+    ps.at += 1
+    if c == '.' {
+        atom.push(Op.Any)
+    } else if c == '^' {
+        atom.push(Op.Start)
+    } else if c == '$' {
+        atom.push(Op.End)
+    } else if c == '[' {
+        atom.push(parse_class(mut ps))
+    } else if c == '(' {
+        if ps.at < ps.pattern.len() && ps.pattern.byte(ps.at) == '?' { ps.ok = false }
+        append(mut atom, parse_choice(mut ps), 0)
+        if ps.at < ps.pattern.len() && ps.pattern.byte(ps.at) == ')' {
+            ps.at += 1
+        } else {
+            ps.ok = false
+        }
+    } else if c == '\\' {
+        if ps.at >= ps.pattern.len() {
+            ps.ok = false
+        } else {
+            let e = ps.pattern.byte(ps.at)
+            ps.at += 1
+            if escape_class(e) is .Some(ranges) {
+                atom.push(Op.Class(ranges.clone(), e == 'D' || e == 'W' || e == 'S'))
+            } else {
+                if alnum(e) { ps.ok = false }
+                atom.push(Op.Byte(e))
+            }
+        }
+    } else if c == '*' || c == '+' || c == '?' || c == '{' {
+        ps.ok = false
+    } else {
+        atom.push(Op.Byte(c))
+    }
+    if ps.at >= ps.pattern.len() { return atom }
+    let r = ps.pattern.byte(ps.at)
+    if r != '*' && r != '+' && r != '?' { return atom }
+    ps.at += 1
+    // A lazy `?` after a repetition changes nothing for a yes/no match.
+    if ps.at < ps.pattern.len() && ps.pattern.byte(ps.at) == '?' { ps.at += 1 }
+    let n = atom.len()
+    let out: Vec<Op> = []
+    if r == '*' {
+        out.push(Op.Split(1, n + 2))
+        append(mut out, atom, 1)
+        out.push(Op.Jump(0))
+    } else if r == '+' {
+        append(mut out, atom, 0)
+        out.push(Op.Split(0, n + 1))
+    } else {
+        out.push(Op.Split(1, n + 1))
+        append(mut out, atom, 1)
+    }
+    out
+}
+
+priv fn parse_sequence(mut ps: Parser) -> Vec<Op> {
+    let code: Vec<Op> = []
+    while ps.ok && ps.at < ps.pattern.len() {
+        let c = ps.pattern.byte(ps.at)
+        if c == '|' || c == ')' { break }
+        let piece = parse_piece(mut ps)
+        let shift = code.len()
+        append(mut code, piece, shift)
+    }
+    code
+}
+
+priv fn parse_choice(mut ps: Parser) -> Vec<Op> {
+    let left = parse_sequence(mut ps)
+    if !(ps.ok && ps.at < ps.pattern.len() && ps.pattern.byte(ps.at) == '|') { return left }
+    ps.at += 1
+    let right = parse_choice(mut ps)
+    let code: Vec<Op> = []
+    let a = left.len()
+    let b = right.len()
+    code.push(Op.Split(1, a + 2))
+    append(mut code, left, 1)
+    code.push(Op.Jump(a + b + 2))
+    append(mut code, right, a + 2)
+    code
+}
+
+/// `.None` for a pattern this matcher cannot compile; it then only matches as plain text.
+priv fn compile(pattern: str) -> Option<Vec<Op>> {
+    let ps = Parser { pattern: pattern.clone(), at: 0, ok: true }
+    let code = parse_choice(mut ps)
+    if !ps.ok || ps.at != pattern.len() { return .None }
+    code.push(Op.Match)
+    .Some(code)
+}
+
+/// Follow jumps and assertions from `pc`, collecting the instructions that wait for a byte.
+priv fn follow(code: Vec<Op>, pc: u64, at: u64, len: u64, mut seen: Vec<u64>, mut waiting: Vec<u64>) -> bool {
+    if seen[pc] == at + 1 { return false }
+    seen[pc] = at + 1
+    match code[pc] {
+        .Match => true,
+        .Jump(to) => follow(code, to, at, len, mut seen, mut waiting),
+        .Split(a, b) => follow(code, a, at, len, mut seen, mut waiting)
+            || follow(code, b, at, len, mut seen, mut waiting),
+        .Start => at == 0 && follow(code, pc + 1, at, len, mut seen, mut waiting),
+        .End => at == len && follow(code, pc + 1, at, len, mut seen, mut waiting),
+        _ => {
+            waiting.push(pc)
+            false
+        },
+    }
+}
+
+priv fn accepts(op: Op, c: u8) -> bool {
+    match op {
+        .Byte(b) => b == c,
+        .Any => c != '\n',
+        .Class(ranges, negated) => {
+            let found = false
+            for r in ranges {
+                if c >= r.0 && c <= r.1 { found = true }
+            }
+            found != negated
+        },
+        _ => false,
+    }
+}
+
+/// Python's `re.search`.
+priv fn search(code: Vec<Op>, text: str) -> bool {
+    let seen: Vec<u64> = []
+    for _i in 0u64..code.len() { seen.push(0u64) }
+    let current: Vec<u64> = []
+    for at in 0u64..text.len() + 1 {
+        if follow(code, 0, at, text.len(), mut seen, mut current) { return true }
+        if at == text.len() { break }
+        let c = text.byte(at)
+        let next: Vec<u64> = []
+        for pc in current {
+            if accepts(code[pc], c) {
+                if follow(code, pc + 1, at + 1, text.len(), mut seen, mut next) { return true }
+            }
+        }
+        current = next
+    }
+    false
+}
+
+/// Whether one `--skip-path` pattern covers `path`: as a regular expression or as plain text.
+pub fn path_matches(pattern: str, path: str) -> bool {
+    if path.contains(pattern) { return true }
+    // checkov escapes a pattern that starts like a hidden name.
+    if pattern.len() > 1 && pattern.byte(0) == '.' && pattern.byte(1) != '.' { return false }
+    if compile(pattern) is .Some(code) { return search(code, path) }
+    false
+}
+
+/// Whether `rel`, or a directory above it below `root`, is skipped.
+pub fn path_skipped(patterns: Vec<str>, root: str, rel: str) -> bool {
+    if patterns.len() == 0 { return false }
+    let path: str = root.clone()
+    for seg in rel.split("/") {
+        path.push("/")
+        let part: str = seg.clone()
+        path.push(part)
+        for pattern in patterns {
+            if path_matches(pattern, path) { return true }
+        }
+    }
+    false
+}
+
+/// `path` made absolute against the shell's `PWD`, with `.` and `..` resolved.
+pub fn absolute(path: str) -> str needs { std.sys.Env } {
+    let full: str = if path.starts_with("/") {
+        path.clone()
+    } else {
+        let cwd: str = try {
+            std.os.env("PWD")?
+        } catch {
+            _ => "",
+        }
+        "${cwd}/${path}"
+    }
+    let parts: Vec<str> = []
+    for seg in full.split("/") {
+        if seg == "" || seg == "." { continue }
+        if seg == ".." {
+            if parts.len() > 0 { let _ = try parts.pop() }
+            continue
+        }
+        parts.push(seg.clone())
+    }
+    "/${std.text.join(parts, "/")}"
+}

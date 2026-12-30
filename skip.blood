@@ -8,6 +8,8 @@ namespace tfscan
 pub struct SkipComment {
     pub line: u64,
     pub id: str,
+    /// The reason given after `:`.
+    pub note: str,
 }
 
 priv fn id_byte(c: u8) -> bool {
@@ -39,15 +41,20 @@ priv fn skip_ids(text: str, line: u64, mut out: Vec<SkipComment>) {
     if !found { return }
     let i = start
     while i < text.len() && text.byte(i) == ' ' { i += 1 }
+    let ids: Vec<str> = []
     loop {
         let begin = i
         while i < text.len() && id_byte(text.byte(i)) { i += 1 }
-        if i == begin { return }
+        if i == begin { break }
         let id: str = text[begin..i].clone()
-        out.push(SkipComment { line, id })
-        if i >= text.len() || text.byte(i) != ',' { return }
+        ids.push(id)
+        if i >= text.len() || text.byte(i) != ',' { break }
         i += 1
     }
+    let end = text.len()
+    if end > 0 && text.byte(end - 1) == '\r' { end -= 1 }
+    let note: str = if i + 1 < end && text.byte(i) == ':' { text[i + 1..end].clone() } else { "No comment provided" }
+    for id in ids { out.push(SkipComment { line, id: id.clone(), note: note.clone() }) }
 }
 
 pub fn collect_skips(source: str) -> Vec<SkipComment> {
@@ -63,8 +70,16 @@ pub fn collect_skips(source: str) -> Vec<SkipComment> {
 }
 
 /// The ids suppressed for a block: comments strictly inside its first and last line.
-pub fn skips_within(comments: Vec<SkipComment>, first: u64, last: u64, mut into: Vec<str>) {
+pub fn skips_within(comments: Vec<SkipComment>, first: u64, last: u64, mut into: Vec<SkipComment>) {
     for c in comments {
-        if first < c.line && c.line < last { into.push(c.id.clone()) }
+        if first < c.line && c.line < last { into.push(c.clone()) }
     }
+}
+
+/// The reason `id` is suppressed, if it is.
+pub fn suppression(skips: Vec<SkipComment>, id: str) -> Option<str> {
+    for c in skips {
+        if c.id == id { return .Some(c.note.clone()) }
+    }
+    .None
 }

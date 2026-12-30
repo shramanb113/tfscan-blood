@@ -82,6 +82,25 @@ blood build --release -o tfscan
 ./tfscan --list
 ```
 
+| option | what it does (as in checkov) |
+|---|---|
+| `-d <dir>` | scan a directory tree |
+| `-f <file>...` | scan only these files, without resolving modules; repeatable |
+| `--check ID,ID` | run only these checks |
+| `--skip-check ID,ID` | leave checks out; `*` and `?` match |
+| `--skip-path <pattern>` | leave out paths matching a regular expression; repeatable, not used with `-f` |
+| `--soft-fail` | exit 0 even when checks fail |
+| `-o lines` | one `ID VERDICT file resource` line per result, for scripts (not a checkov option) |
+
+The default output is a report laid out like checkov's: totals, then each result with its check name,
+resource, file and line range, the calling module block, the code of a failed block and the reason
+given in a `checkov:skip` comment. It has no colour, and no guide links: checkov 3.4.20 has none when
+run offline. `--skip-path` patterns support literals, `.`, classes, groups, `|`, `*`, `+`, `?`, `^`
+and `$`; a pattern using anything else is matched as plain text only.
+
+A release up to v0.1.0 has only `-d`, `--check`, `--watch`, `--list` and `--parse-only`, and always
+prints the line format.
+
 Exit code: `0` all passed, `1` findings, `2` error.
 
 ## How close is it to checkov?

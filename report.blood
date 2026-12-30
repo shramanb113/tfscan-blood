@@ -1,0 +1,123 @@
+/// The readable report, laid out like checkov 3.4.20's console output (Apache-2.0, see NOTICE:
+/// common/output/report.py `print_console` and record.py `to_string`), without colour.
+namespace tfscan
+
+/// One result, with what the report shows about it.
+pub struct Finding {
+    pub id: str,
+    /// "PASSED", "FAILED" or "SKIPPED".
+    pub verdict: str,
+    pub address: str,
+    pub file_id: u64,
+    pub first: u64,
+    pub last: u64,
+    /// The `module` block that brought the resource in: file, first and last line.
+    pub caller: Option<(u64, u64, u64)>,
+    /// The suppression comment of a skipped result.
+    pub note: str,
+}
+
+/// checkov stops printing code at this many lines.
+priv const CODE_LIMIT: u64 = 50
+
+/// A source line without the control characters that could drive a terminal.
+priv fn printable(line: str) -> str {
+    let clean = true
+    for i in 0u64..line.len() {
+        let c = line.byte(i)
+        if (c < 32 && c != '\t') || c == 127 {
+            clean = false
+            break
+        }
+    }
+    if clean { return line.clone() }
+    let out: str = ""
+    let from: u64 = 0
+    for i in 0u64..line.len() {
+        let c = line.byte(i)
+        if (c < 32 && c != '\t') || c == 127 {
+            let part: str = line[from..i].clone()
+            out.push(part)
+            from = i + 1
+        }
+    }
+    let tail: str = line[from..].clone()
+    out.push(tail)
+    out
+}
+
+priv fn code(source: str, first: u64, last: u64, mut out: std.bytes.Bytes) {
+    if last < first { return }
+    out.push_byte('\n')
+    if last - first + 1 >= CODE_LIMIT {
+        out.push_str("\t\tCode lines for this resource are too many. Please use IDE of your choice to review the file.\n")
+        return
+    }
+    let width = "${last}".len()
+    let n: u64 = 0
+    for text in source.split("\n") {
+        n += 1
+        if n < first { continue }
+        if n > last { break }
+        let number = "${n}"
+        out.push_str("\t\t")
+        out.push_str(number)
+        for _pad in number.len()..width { out.push_byte(' ') }
+        out.push_str(" | ")
+        let line: str = text.clone()
+        out.push_str(printable(line))
+        out.push_byte('\n')
+    }
+    out.push_byte('\n')
+}
+
+priv fn record(f: Finding, p: Project, mut out: std.bytes.Bytes) {
+    let title = "Check: ${f.id}: \"${check_name(f.id)}\"\n\t${f.verdict} for resource: ${printable(f.address)}\n"
+    out.push_str(title)
+    if f.verdict == "SKIPPED" {
+        let note = "\tSuppress comment: ${printable(f.note)}\n"
+        out.push_str(note)
+    }
+    let location = "\tFile: /${printable(p.files[f.file_id].rel)}:${f.first}-${f.last}\n"
+    out.push_str(location)
+    if f.caller is .Some(c) {
+        let calling = "\tCalling File: /${printable(p.files[c.0].rel)}:${c.1}-${c.2}\n"
+        out.push_str(calling)
+    }
+    if f.verdict == "FAILED" { code(p.files[f.file_id].source, f.first, f.last, mut out) }
+}
+
+/// The whole report: totals, then the passed, failed and skipped results, then parse failures.
+pub fn render(findings: Vec<Finding>, p: Project) -> std.bytes.Bytes {
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let skipped: u64 = 0
+    for f in findings {
+        if f.verdict == "PASSED" { passed += 1 }
+        if f.verdict == "FAILED" { failed += 1 }
+        if f.verdict == "SKIPPED" { skipped += 1 }
+    }
+    let out = std.bytes.Bytes.with_capacity(findings.len() * 256 + 256)
+    let totals = "terraform scan results:\n\nPassed checks: ${passed}, Failed checks: ${failed}, Skipped checks: ${skipped}"
+    out.push_str(totals)
+    if p.failed.len() > 0 {
+        let errors = ", Parsing errors: ${p.failed.len()}"
+        out.push_str(errors)
+    }
+    out.push_str("\n\n")
+    for verdict in ["PASSED", "FAILED", "SKIPPED"] {
+        for f in findings {
+            if f.verdict == verdict { record(f, p, mut out) }
+        }
+    }
+    for failure in p.failed {
+        // The reason goes to stderr; the report names the file, as checkov's does.
+        for part in failure.split(": ") {
+            let file: str = part.clone()
+            let line = "Error parsing file ${printable(file)}\n"
+            out.push_str(line)
+            break
+        }
+    }
+    out
+}
