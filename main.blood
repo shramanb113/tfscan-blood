@@ -148,8 +148,11 @@ priv fn scan(a: Args, selected: Vec<str>) -> Scan needs { std.sys.Fs, std.sys.En
                 note = reason.clone()
             } else {
                 // The one check whose answer depends on the date.
+                // And the one that reads other resources.
                 let result = if id == "CKV_AWS_380" {
                     transfer_policy_age(res.conf, month)
+                } else if id == "CKV_AWS_379" && res.rtype == "aws_s3_bucket_acl" {
+                    secure_transport_acl(res.conf, resources)
                 } else {
                     run_check(id, res)
                 }

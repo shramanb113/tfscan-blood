@@ -418,3 +418,111 @@ pub fn run_misc(id: str, c: TVal) -> Option<Verdict> {
     }
     .Some(out)
 }
+
+/// The bucket a `bucket` argument names: the reference without its last part.
+priv fn bucket_name(v: TVal) -> Option<str> {
+    let .Some(s) = text_value(v) else { return .None }
+    let cut = s.len()
+    for i in 0u64..s.len() {
+        if s.byte(i) == '.' { cut = i }
+    }
+    let head: str = s[..cut].clone()
+    .Some(head)
+}
+
+/// The first resource of type `rtype` set up for `bucket`.
+priv fn attached(all: Vec<Res>, rtype: str, bucket: str) -> Option<TVal> {
+    for res in all {
+        if res.kind != "resource" || res.rtype != rtype { continue }
+        if member(res.conf, "bucket") is .Some(v) {
+            if bucket_name(v) is .Some(name) {
+                if name == bucket { return .Some(res.conf.clone()) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn lower_is(v: TVal, want: str) -> bool {
+    if text_value(v) is .Some(s) { return lower_case(s) == want }
+    false
+}
+
+/// Whether a bucket policy refuses plain HTTP.
+priv fn secure_transport(policy: TVal) -> Verdict {
+    for statement in listed(member(policy, "Statement") ?? TVal.List([])) {
+        let .Some(effect) = member(statement, "Effect") else { continue }
+        let allow = equals(effect, "Allow")
+        if !allow && !equals(effect, "Deny") { continue }
+        let .Some(condition) = member(statement, "Condition") else { continue }
+        let .Some(flags) = member(condition, "Bool") else { continue }
+        let .Some(secure) = member(flags, "aws:SecureTransport") else { continue }
+        if !allow && !truthy(secure) { return .Pass }
+        if text_value(secure).is_none() { return .Skip }
+        if lower_is(secure, if allow { "true" } else { "false" }) { return .Pass }
+    }
+    .Fail
+}
+
+priv fn blocked(block: TVal, name: str) -> bool { truthy(member(block, name) ?? TVal.Null) }
+
+/// CKV_AWS_379, the one check that looks at other resources: a bucket ACL that opens the bucket
+/// to everyone needs a website configuration or a policy that requires HTTPS.
+pub fn secure_transport_acl(c: TVal, all: Vec<Res>) -> Verdict {
+    let public = false
+    let guard: Option<TVal> = .None
+    let bucket: str = ""
+    let named = false
+    if get0(c, "bucket") is .Some(v) {
+        if bucket_name(v) is .Some(name) {
+            bucket = name.clone()
+            named = true
+        }
+    }
+    if attr_in(c, "acl", ["public-read", "public-read-write"]) {
+        if !named { return .Skip }
+        guard = attached(all, "aws_s3_bucket_public_access_block", bucket)
+        match guard {
+            .Some(g) => { public = !blocked(g, "restrict_public_buckets") && !blocked(g, "block_public_acls") },
+            .None => { public = true },
+        }
+    }
+    if !public {
+        if get0(c, "access_control_policy") is .Some(acp) {
+            for grant in each(acp, "grant") {
+                let .Some(grantee) = get0(grant, "grantee") else { continue }
+                if !attr_is(grantee, "uri", "http://acs.amazonaws.com/groups/global/AllUsers") { continue }
+                if !named { return .Skip }
+                if guard.is_none() { guard = attached(all, "aws_s3_bucket_public_access_block", bucket) }
+                match guard {
+                    .Some(g) => { if !blocked(g, "block_public_acls") { public = true } },
+                    .None => { public = true },
+                }
+            }
+        }
+    }
+    if !public { return .Pass }
+    if !named { return .Skip }
+    if attached(all, "aws_s3_bucket_website_configuration", bucket).is_some() { return .Pass }
+    let .Some(policy_resource) = attached(all, "aws_s3_bucket_policy", bucket) else { return .Skip }
+    let .Some(policy) = member(policy_resource, "policy") else { return .Skip }
+    if policy is .Obj(_) { return secure_transport(policy) }
+    if text_value(policy) is .Some(s) {
+        if s.starts_with("data.") && s.ends_with(".json") {
+            let target: str = s[5..s.len() - 5].clone()
+            for res in all {
+                if res.kind != "data" || "${res.rtype}.${label_of(res.address)}" != target { continue }
+                if !has(res.conf, "statement") { return .Skip }
+                return .Fail
+            }
+        }
+    }
+    .Skip
+}
+
+/// The name label of a block address.
+priv fn label_of(address: str) -> str {
+    let last: str = ""
+    for part in address.split(".") { last = part.clone() }
+    last
+}

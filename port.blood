@@ -143,6 +143,7 @@ pub fn port_types(id: str) -> Vec<str> {
         "CKV_AWS_290" => ["aws_iam_role_policy", "aws_iam_user_policy", "aws_iam_group_policy", "aws_iam_policy", "aws_ssoadmin_permission_set_inline_policy"],
         "CKV_AWS_355" => ["aws_iam_role_policy", "aws_iam_user_policy", "aws_iam_group_policy", "aws_iam_policy", "aws_ssoadmin_permission_set_inline_policy"],
         "CKV_AWS_356" => ["data:aws_iam_policy_document"],
+        "CKV_AWS_379" => ["aws_s3_bucket_acl"],
         _ => [],
     }
 }
@@ -157,7 +158,7 @@ pub fn port_ids() -> Vec<str> {
         231, 232, 240, 241, 249, 250, 253, 254, 255, 256, 257, 259, 261, 265, 273, 275, 283, 286,
         287, 288, 289, 290, 296, 303, 308, 310, 312, 314, 315, 317, 318, 322, 328, 329, 331, 332,
         334, 335, 336, 337, 340, 342, 349, 350, 351, 352, 354, 355, 356, 357, 358, 360, 361, 364,
-        375, 376, 380, 381, 385, 386, 388, 391, 392, 393,
+        375, 376, 379, 380, 381, 385, 386, 388, 391, 392, 393,
     ] {
         out.push("CKV_AWS_${n}")
     }
