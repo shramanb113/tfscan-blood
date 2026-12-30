@@ -7,22 +7,23 @@ that isn't a demo.
 So I ported part of checkov, the Terraform security scanner, into it. I called it
 [tfscan](https://github.com/shramanb113/tfscan-blood).
 
-On 861 Terraform files, running the same 231 checks, tfscan finished in about 8 seconds. checkov
-took about 7 minutes.
+On 861 Terraform files, running the same 375 checks, tfscan finished in about 3 seconds. checkov
+took about 9 minutes.
 
 Before you get excited about that: it isn't a fair fight. checkov does a lot more work than my port
 does. I'll get to it.
 
 ## What it can do
 
-It has 231 of checkov's 456 AWS Terraform check IDs, with the same names, so you can line the two
-up. It follows local modules, handles `count` and `for_each`, respects `checkov:skip` comments and
-reads `.tf.json`.
+It has all 375 AWS checks that checkov writes in Python, under the same IDs, so you can line the
+two up. It follows local modules, handles `count` and `for_each`, respects `checkov:skip` comments
+and reads `.tf.json`. The everyday options are there too: `--skip-check`, `--soft-fail`, `-f` and
+`--skip-path`, plus a report laid out like checkov's.
 
 There's also a `--watch` mode, which I didn't take from checkov. Save a file and it tells you what
 you just broke, or fixed.
 
-It's about 4,700 lines of Blood, and 1,900 of those are a generated table. I didn't write the HCL
+It's about 9,000 lines of Blood, and 2,700 of those are generated tables. I didn't write the HCL
 parser. That's a modified copy of [blood-hcl](https://github.com/travisjeffery/blood-hcl) by Travis
 Jeffery.
 
@@ -35,11 +36,12 @@ keeps the raw text and moves on.
 
 Then it runs the checks. A lot of checkov's checks boil down to "look at this attribute, is it set
 right?", so a small Python script turns those into a table and one evaluator runs them all. The
-trickier ones, like security groups and IAM policies, are ported by hand.
+trickier ones, like security groups and IAM policies, are ported by hand. The IAM analysis checks
+use a table of AWS actions generated from the same policy_sentry data checkov uses.
 
 ## About that speed
 
-tfscan ran three times, between 7.7 and 8.3 seconds. checkov 3.4.20 ran once, at 428 seconds. Same
+tfscan ran three times, between 3.1 and 3.5 seconds. checkov 3.4.20 ran once, at 533 seconds. Same
 machine (WSL2 Ubuntu), one tool at a time.
 
 Now the catches. checkov builds a graph of your whole project and renders variables far more
@@ -51,17 +53,18 @@ one, so I can't tell you how much of the gap is Blood and how much is me doing l
 A fast scanner that gives wrong answers is useless. I ran both on eight `terraform-aws-modules`
 repos I hadn't used to fix anything, 224 files in all.
 
-checkov reported 752 findings. tfscan matched 708 of them (94%), missed 44, and reported 85 that
-checkov didn't. Most of the trouble comes from the part I didn't port, the variable renderer and
-graph engine.
+checkov reported 1,360 findings. tfscan matched 1,339 of them (98%) and missed 21. It also
+reported 198 that checkov didn't, mostly passes, which is 13% of everything tfscan reported there.
+That's the weak spot, and most of the trouble comes from the part I didn't port, the variable
+renderer and graph engine.
 
-One more thing: plenty of the 231 checks never ran into a matching resource in the real projects I
-tried. Those have only been tested on tiny examples I set up for them.
+One more thing: plenty of the 375 checks never ran into a matching resource in the real projects I
+tried. Those have only been tested on tiny examples set up for them.
 
 ## What it can't do
 
-No graph checks (`CKV2_*`), no custom policies, no remote or registry modules, nothing outside AWS,
-and none of the IAM checks that need checkov's action database. Please don't swap checkov out for
+No graph checks (`CKV2_*`), no custom policies, no remote or registry modules and nothing outside
+AWS. Please don't swap checkov out for
 it. Run both.
 
 I'm not done with it. I'll keep developing tfscan, and the goal is to make it as good as checkov.
@@ -78,7 +81,8 @@ and you can do that yourself with `compare.py`.
 
 ## Try it
 
-There's a Linux x86_64 binary, no Blood install needed. The command is in the
+There's a Linux x86_64 binary, no Blood install needed. The released binary (v0.1.0) is older,
+with fewer checks, so build from source for everything above. Both commands are in the
 [README](https://github.com/shramanb113/tfscan-blood). If it disagrees with checkov on your code,
 I'd love to see that case.
 
