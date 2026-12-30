@@ -98,7 +98,10 @@ pub fn eval(e: hcl.Expr, ctx: Ctx, fns: Map<str, hcl.Func>) -> TVal {
                 _ => unknown(e),
             }
         },
-        .FuncCall { name, args, expand_final, .. } => call(e, name, args, expand_final, ctx, fns),
+        .FuncCall { name, args, expand_final, .. } => {
+            if name == "compact" && conditional_elements(args) { return unknown(e) }
+            call(e, name, args, expand_final, ctx, fns)
+        },
         .AttrAccess { base, name, .. } => {
             if base is .Var { name: root, .. } {
                 if ctx.binds.get_view_str(root) is .None {
@@ -319,6 +322,24 @@ priv fn chain_cond(e: hcl.Expr, ctx: Ctx, fns: Map<str, hcl.Func>) -> Option<TVa
     let head = eval(ops[0], ctx, fns)
     if head is .Bool(_) { return .Some(head) }
     .None
+}
+
+/// Whether a list literal holds a conditional on a comparison or an `&&`/`||`: checkov cannot
+/// render such a `compact` and is left with its text.
+priv fn conditional_elements(args: Vec<hcl.Expr>) -> bool {
+    for a in args {
+        if a is .TupleCons { elems, .. } {
+            for x in elems {
+                if x is .Conditional { cond, .. } {
+                    if has_comparison(cond) { return true }
+                    if cond is .Binary { op, .. } {
+                        if op is .And | .Or { return true }
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Whether checkov leaves a `for_each` expression unrendered, so the block is not duplicated:
