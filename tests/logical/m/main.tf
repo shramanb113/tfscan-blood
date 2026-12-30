@@ -33,4 +33,11 @@ locals {
 resource "aws_cloudwatch_log_group" "l_not" { count = local.l_not ? 1 : 0 }
 resource "aws_cloudwatch_log_group" "l_any" { count = local.l_any ? 1 : 0 }
 resource "aws_cloudwatch_log_group" "d_not" { count = local.l_nand && !var.layer ? 1 : 0 }
-resource "aws_cloudwatch_log_group" "d_any" { count = var.layer || var.nope || var.create ? 1 : 0 }
+
+
+locals {
+  managed = var.kind != "s3"
+  l_after = var.create && var.other && local.managed
+}
+
+resource "aws_cloudwatch_log_group" "l_after" { count = local.l_after ? 1 : 0 }

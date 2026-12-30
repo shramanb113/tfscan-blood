@@ -2,6 +2,7 @@ CKV_AWS_338 FAILED m/main.tf module.defaults.aws_cloudwatch_log_group.d_and[0]
 CKV_AWS_338 FAILED m/main.tf module.defaults.aws_cloudwatch_log_group.d_nand[0]
 CKV_AWS_338 FAILED m/main.tf module.defaults.aws_cloudwatch_log_group.d_not[0]
 CKV_AWS_338 FAILED m/main.tf module.defaults.aws_cloudwatch_log_group.d_or[0]
+CKV_AWS_338 FAILED m/main.tf module.defaults.aws_cloudwatch_log_group.l_after
 CKV_AWS_338 FAILED m/main.tf module.defaults.aws_cloudwatch_log_group.l_and
 CKV_AWS_338 FAILED m/main.tf module.defaults.aws_cloudwatch_log_group.l_nand[0]
 CKV_AWS_338 FAILED m/main.tf module.defaults.aws_cloudwatch_log_group.l_not
@@ -10,6 +11,7 @@ CKV_AWS_338 FAILED m/main.tf module.defaults.aws_cloudwatch_log_group.l_three
 CKV_AWS_338 FAILED m/main.tf module.defaults.aws_cloudwatch_log_group.l_two[0]
 CKV_AWS_338 FAILED m/main.tf module.disabled.aws_cloudwatch_log_group.d_and[0]
 CKV_AWS_338 FAILED m/main.tf module.disabled.aws_cloudwatch_log_group.d_not
+CKV_AWS_338 FAILED m/main.tf module.disabled.aws_cloudwatch_log_group.l_after
 CKV_AWS_338 FAILED m/main.tf module.disabled.aws_cloudwatch_log_group.l_and[0]
 CKV_AWS_338 FAILED m/main.tf module.disabled.aws_cloudwatch_log_group.l_nand
 CKV_AWS_338 FAILED m/main.tf module.disabled.aws_cloudwatch_log_group.l_not

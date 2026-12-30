@@ -446,7 +446,8 @@ priv fn local_rank(e: hcl.Expr, ctx: Ctx) -> u64 {
         let level = (ctx.ranks.get_cloned(key) ?? 0) / LEVEL
         if level > deepest { deepest = level }
     }
-    (deepest + 1) * LEVEL
+    // After the module arguments of the same level.
+    (deepest + 1) * LEVEL + LEVEL / 2
 }
 
 /// Prefix of the marker entry recording that a local depends on a module output.
