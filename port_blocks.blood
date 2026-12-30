@@ -1,0 +1,710 @@
+/// Checks that walk nested blocks (Apache-2.0, see NOTICE). Where checkov's class would raise on a
+/// missing key, nothing is reported, as checkov reports nothing then.
+namespace tfscan
+
+priv fn listener_protocol(c: TVal) -> Verdict {
+    let .Some(protocol) = get0(c, "protocol") else { return .Fail }
+    if let_dependent(protocol) { return .Skip }
+    if text_value(protocol) is .Some(p) {
+        let secure: Vec<str> = ["HTTPS", "TLS", "TCP", "UDP", "TCP_UDP"]
+        if secure.contains(p) { return .Pass }
+        if p != "HTTP" { return .Fail }
+    } else {
+        return .Fail
+    }
+    let .Some(action) = get0(c, "default_action") else { return .Fail }
+    if !attr_is(action, "type", "redirect") || !has(action, "redirect") { return .Fail }
+    let .Some(redirect) = get0(action, "redirect") else { return .Fail }
+    let .Some(to) = member(redirect, "protocol") else { return .Skip }
+    if equals(to, "HTTPS") { .Pass } else { .Fail }
+}
+
+/// `_is_variable_dependant`.
+priv fn let_dependent(v: TVal) -> bool {
+    if v is .Unknown(s) {
+        return s.starts_with("var.") || s.starts_with("local.") || s.starts_with("module.")
+            || s.starts_with("data.") || s.contains("$")
+    }
+    false
+}
+
+priv fn node_to_node(c: TVal) -> Verdict {
+    let .Some(cluster) = first_object(c, "cluster_config") else { return .Pass }
+    let .Some(count) = member(cluster, "instance_count") else { return .Pass }
+    let n: f64 = match count {
+        .Num(x) => x,
+        .Bool(b) => if b { 1.0 } else { 0.0 },
+        _ => return .Skip,
+    }
+    if n == 0.0 { return .Skip }
+    if n <= 1.0 { return .Pass }
+    if get0(c, "node_to_node_encryption") is .Some(n2n) {
+        if member(n2n, "enabled") is .Some(on) {
+            if on is .Bool(b) { return pass_if(b) }
+            return .Skip
+        }
+    }
+    .Fail
+}
+
+priv fn viewer_policy(c: TVal) -> Verdict {
+    if first_object(c, "default_cache_behavior") is .Some(b) {
+        if attr_is(b, "viewer_protocol_policy", "allow-all") { return .Fail }
+    }
+    for b in each(c, "ordered_cache_behavior") {
+        if !(b is .Obj(_)) { continue }
+        if !has(b, "viewer_protocol_policy") { return .Skip }
+        if attr_is(b, "viewer_protocol_policy", "allow-all") { return .Fail }
+    }
+    .Pass
+}
+
+priv fn public_access_cidrs(c: TVal) -> Verdict {
+    let .Some(vpc) = get0(c, "vpc_config") else { return .Skip }
+    if member(vpc, "endpoint_public_access") is .Some(open) {
+        if !truthy(open) { return .Pass }
+    }
+    let .Some(cidrs) = member(vpc, "public_access_cidrs") else { return .Fail }
+    match cidrs {
+        .List(xs) => pass_if(xs.len() > 0 && !py_in(cidrs, "0.0.0.0/0")),
+        .Str(s) => pass_if(s.len() > 0 && !s.contains("0.0.0.0/0")),
+        .Unknown(s) => pass_if(s.len() > 0 && !s.contains("0.0.0.0/0")),
+        .Obj(m) => pass_if(m.len() > 0 && !has(cidrs, "0.0.0.0/0")),
+        _ => .Skip,
+    }
+}
+
+priv fn method_authorization(c: TVal) -> Verdict {
+    if !has(c, "http_method") || attr_is(c, "http_method", "OPTIONS") { return .Pass }
+    let open = !has(c, "authorization") || attr_is(c, "authorization", "NONE")
+    let keyless = if get0(c, "api_key_required") is .Some(v) {
+        if v is .Bool(b) { !b } else { false }
+    } else {
+        true
+    }
+    pass_if(!(open && keyless))
+}
+
+priv fn container_insights(c: TVal) -> Verdict {
+    for setting in each(c, "setting") {
+        if !(setting is .Obj(_)) || !attr_is(setting, "name", "containerInsights") { continue }
+        let .Some(value) = member(setting, "value") else { return .Skip }
+        return pass_if(equals(value, "enabled") || equals(value, "enhanced"))
+    }
+    .Fail
+}
+
+priv fn build_artifact(c: TVal) -> Verdict {
+    if !has(c, "artifacts") { return .Skip }
+    let .Some(artifact) = first_object(c, "artifacts") else { return .Pass }
+    let .Some(kind) = member(artifact, "type") else { return .Skip }
+    if equals(kind, "NO_ARTIFACTS") { return .Skip }
+    pass_if(!attr_bool(artifact, "encryption_disabled", true))
+}
+
+priv fn build_key(c: TVal) -> Verdict {
+    let .Some(artifact) = get0(c, "artifacts") else { return .Skip }
+    if artifact is .Obj(_) {
+        let .Some(kind) = member(artifact, "type") else { return .Skip }
+        if equals(kind, "NO_ARTIFACTS") { return .Skip }
+    }
+    pass_if(has(c, "encryption_key"))
+}
+
+priv fn broker_logging(c: TVal) -> Verdict {
+    let .Some(info) = get0(c, "logging_info") else { return .Fail }
+    let .Some(logs) = get0(info, "broker_logs") else { return .Fail }
+    for name in ["cloudwatch_logs", "firehose", "s3"] {
+        if get0(logs, name) is .Some(sink) {
+            if member(sink, "enabled") is .Some(on) {
+                if on is .Bool(b) && b { return .Pass }
+            }
+        }
+    }
+    .Fail
+}
+
+priv fn broker_encryption(c: TVal) -> Verdict {
+    let .Some(info) = get0(c, "encryption_info") else { return .Fail }
+    let .Some(transit) = get0(info, "encryption_in_transit") else { return .Pass }
+    if member(transit, "client_broker") is .Some(mode) {
+        if !equals(mode, "TLS") { return .Fail }
+    }
+    if member(transit, "in_cluster") is .Some(v) {
+        if v is .Bool(b) && !b { return .Fail }
+    }
+    .Pass
+}
+
+priv fn docdb_logs(c: TVal) -> Verdict {
+    let .Some(logs) = member(c, "enabled_cloudwatch_logs_exports") else { return .Fail }
+    pass_if(py_in(logs, "profiler") || py_in(logs, "audit"))
+}
+
+priv fn docdb_tls(c: TVal) -> Verdict {
+    for p in each(c, "parameter") {
+        if !(p is .Obj(_)) { continue }
+        let .Some(name) = member(p, "name") else { return .Skip }
+        if !equals(name, "tls") { continue }
+        let .Some(value) = member(p, "value") else { return .Skip }
+        if equals(value, "disabled") { return .Fail }
+    }
+    .Pass
+}
+
+priv fn docdb_audit(c: TVal) -> Verdict {
+    for p in each(c, "parameter") {
+        if !(p is .Obj(_)) { continue }
+        let .Some(name) = member(p, "name") else { return .Skip }
+        if !equals(name, "audit_logs") { continue }
+        let .Some(value) = member(p, "value") else { return .Skip }
+        if py_in(value, "enabled") || py_in(value, "ddl") || py_in(value, "all") { return .Pass }
+    }
+    .Fail
+}
+
+priv fn redshift_ssl(c: TVal) -> Verdict {
+    for p in each(c, "parameter") {
+        if !(p is .Obj(_)) { continue }
+        let .Some(name) = member(p, "name") else { return .Skip }
+        if !equals(name, "require_ssl") { continue }
+        if attr_bool(p, "value", true) { return .Pass }
+    }
+    .Fail
+}
+
+priv fn classic_access_logs(c: TVal) -> Verdict {
+    let .Some(logs) = get0(c, "access_logs") else { return .Fail }
+    if !has(logs, "enabled") { return .Pass }
+    pass_if(attr_bool(logs, "enabled", true))
+}
+
+priv fn catalog_encryption(c: TVal) -> Verdict {
+    let .Some(settings) = get0(c, "data_catalog_encryption_settings") else { return .Fail }
+    let at_rest = false
+    let passwords = false
+    if get0(settings, "encryption_at_rest") is .Some(rest) {
+        at_rest = has(rest, "sse_aws_kms_key_id") && attr_is(rest, "catalog_encryption_mode", "SSE-KMS")
+    }
+    if get0(settings, "connection_password_encryption") is .Some(conn) {
+        if has(conn, "aws_kms_key_id") {
+            if member(conn, "return_connection_password_encrypted") is .Some(v) {
+                if v is .Bool(b) && b { passwords = true }
+            }
+        }
+    }
+    pass_if(at_rest && passwords)
+}
+
+priv fn efs_in_transit(c: TVal) -> Verdict {
+    for volume in each(c, "volume") {
+        if !(volume is .Obj(_)) { continue }
+        for efs in each(volume, "efs_volume_configuration") {
+            if !(efs is .Obj(_)) { continue }
+            return pass_if(attr_is(efs, "transit_encryption", "ENABLED"))
+        }
+    }
+    .Pass
+}
+
+priv fn glue_security(c: TVal) -> Verdict {
+    let .Some(config) = get0(c, "encryption_configuration") else { return .Fail }
+    let logs = false
+    let bookmarks = false
+    let storage = false
+    if get0(config, "cloudwatch_encryption") is .Some(x) {
+        logs = has(x, "kms_key_arn") && attr_is(x, "cloudwatch_encryption_mode", "SSE-KMS")
+    }
+    if get0(config, "job_bookmarks_encryption") is .Some(x) {
+        bookmarks = has(x, "kms_key_arn") && attr_is(x, "job_bookmarks_encryption_mode", "CSE-KMS")
+    }
+    if get0(config, "s3_encryption") is .Some(x) {
+        storage = has(x, "s3_encryption_mode") && !attr_is(x, "s3_encryption_mode", "DISABLED")
+    }
+    pass_if(logs && bookmarks && storage)
+}
+
+priv fn node_remote_access(c: TVal) -> Verdict {
+    let .Some(access) = get0(c, "remote_access") else { return .Pass }
+    if !has_members(access) { return .Pass }
+    pass_if(!(has(access, "ec2_ssh_key") && !has(access, "source_security_group_ids")))
+}
+
+priv fn neptune_logs(c: TVal) -> Verdict {
+    let .Some(logs) = member(c, "enable_cloudwatch_logs_exports") else { return .Fail }
+    pass_if(truthy(logs) && py_in(logs, "audit"))
+}
+
+priv fn aggregator(c: TVal) -> Verdict {
+    for name in ["account_aggregation_source", "organization_aggregation_source"] {
+        if first_object(c, name) is .Some(source) {
+            if has(source, "all_regions") { return .Pass }
+        }
+    }
+    .Fail
+}
+
+priv fn listeners_have_certificates(c: TVal) -> Verdict {
+    for listener in each(c, "listener") {
+        if !has(listener, "ssl_certificate_id") { return .Fail }
+    }
+    .Pass
+}
+
+priv fn global_cluster(c: TVal) -> Verdict {
+    if has(c, "source_db_cluster_identifier") { return .Skip }
+    pass_if(set_and_true(c, "storage_encrypted"))
+}
+
+priv fn object_lock(c: TVal) -> Verdict {
+    let .Some(lock) = first_object(c, "object_lock_configuration") else { return .Skip }
+    if !has_members(lock) { return .Skip }
+    let .Some(enabled) = member(lock, "object_lock_enabled") else { return .Fail }
+    let on = match enabled {
+        .List(xs) => xs.len() == 1 && equals(xs[0], "Enabled"),
+        _ => equals(enabled, "Enabled"),
+    }
+    pass_if(on)
+}
+
+priv fn secret_key(c: TVal) -> Verdict {
+    let .Some(key) = member(c, "kms_key_id") else { return .Fail }
+    if !truthy(key) { return .Fail }
+    pass_if(!py_in(key, "aws/"))
+}
+
+priv fn image_recipe(c: TVal) -> Verdict {
+    for mapping in each(c, "block_device_mapping") {
+        let .Some(ebs) = get0(mapping, "ebs") else { continue }
+        if !has(ebs, "encrypted") || !has(ebs, "kms_key_id") { return .Fail }
+    }
+    .Pass
+}
+
+priv fn ami_volumes(c: TVal) -> Verdict {
+    for mapping in each(c, "ebs_block_device") {
+        if has(mapping, "snapshot_id") { continue }
+        let .Some(encrypted) = member(mapping, "encrypted") else { return .Fail }
+        if is_false(encrypted) { return .Fail }
+    }
+    .Pass
+}
+
+/// The leading `major.minor` of the first `\d+.\d+` in `s`.
+priv fn leading_version(s: str) -> Option<(u64, u64)> {
+    let i: u64 = 0
+    while i < s.len() {
+        if !digit(s.byte(i)) {
+            i += 1
+            continue
+        }
+        let (major, after) = digits(s, i)
+        if after + 1 < s.len() && s.byte(after) == '.' && digit(s.byte(after + 1)) {
+            let (minor, _) = digits(s, after + 1)
+            return .Some((major, minor))
+        }
+        i = after
+    }
+    .None
+}
+
+priv fn digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn digits(s: str, from: u64) -> (u64, u64) {
+    let n: u64 = 0
+    let i = from
+    while i < s.len() && digit(s.byte(i)) {
+        if n < 1_000_000 { n = n * 10 + (s.byte(i) - '0').to_u64() }
+        i += 1
+    }
+    (n, i)
+}
+
+/// `\d+\.\d+.\d+`: the second separator is any character.
+priv fn full_version(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if !digit(s.byte(i)) { continue }
+        let (_, a) = digits(s, i)
+        if !(a + 1 < s.len() && s.byte(a) == '.' && digit(s.byte(a + 1))) { continue }
+        let (_, b) = digits(s, a + 1)
+        // `\d+.\d+` after the first dot: the separator may also be a digit.
+        if b + 1 < s.len() && digit(s.byte(b + 1)) { return true }
+        if b >= a + 4 { return true }
+    }
+    false
+}
+
+priv fn mq_version(c: TVal) -> Verdict {
+    let .Some(kind) = get0(c, "engine_type") else { return .Fail }
+    let semantic = if get0(c, "engine_version") is .Some(v) {
+        let .Some(s) = text_value(v) else { return .Skip }
+        s
+    } else {
+        ""
+    }
+    if !full_version(semantic) { return .Skip }
+    let .Some(version) = leading_version(semantic) else { return .Skip }
+    let .Some(engine) = text_value(kind) else { return .Skip }
+    // `mq_type in 'ActiveMQ'` is a substring test.
+    if "ActiveMQ".contains(engine) && (version.0 > 5 || (version.0 == 5 && version.1 >= 17)) { return .Pass }
+    if "RabbitMQ".contains(engine) && (version.0 > 3 || (version.0 == 3 && version.1 >= 11)) { return .Pass }
+    .Fail
+}
+
+priv fn elb_policy(c: TVal) -> Verdict {
+    if !has(c, "policy_attribute") { return .Skip }
+    for policy in each(c, "policy_attribute") {
+        let .Some(name) = get0(policy, "name") else { return .Skip }
+        if equals(name, "Protocol-SSLv3") || equals(name, "Protocol-TLSv1") || equals(name, "Protocol-TLSv1.1") {
+            let .Some(value) = get0(policy, "value") else { return .Skip }
+            if truthy(value) { return .Fail }
+        }
+        if equals(name, "Reference-Security-Policy") {
+            let .Some(value) = get0(policy, "value") else { return .Skip }
+            if text_value(value) is .Some(v) {
+                let old: Vec<str> = [
+                    "ELBSecurityPolicy-2016-08", "ELBSecurityPolicy-TLS-1-1-2017-01", "ELBSecurityPolicy-2015-05",
+                    "ELBSecurityPolicy-2015-03", "ELBSecurityPolicy-2015-02", "ELBSecurityPolicy-TLS-1-0-2015-04",
+                    "ELBSecurityPolicy-2014-10", "ELBSecurityPolicy-Default", "ELBSecurityPolicy-2014-01",
+                ]
+                if old.contains(v) { return .Fail }
+            }
+        }
+    }
+    .Pass
+}
+
+priv fn ecs_logging(c: TVal) -> Verdict {
+    let .Some(configuration) = first_object(c, "configuration") else { return .Skip }
+    let .Some(command) = first_object(configuration, "execute_command_configuration") else { return .Skip }
+    if attr_is(command, "logging", "NONE") { return .Skip }
+    if !has(command, "kms_key_id") { return .Fail }
+    let .Some(logs) = first_object(command, "log_configuration") else { return .Fail }
+    pass_if(attr_bool(logs, "cloud_watch_encryption_enabled", true)
+        || attr_bool(logs, "s3_bucket_encryption_enabled", true))
+}
+
+priv fn firehose(c: TVal, customer_key: bool) -> Verdict {
+    if has(c, "kinesis_source_configuration") { return .Skip }
+    let .Some(sse) = get0(c, "server_side_encryption") else { return .Fail }
+    if !attr_bool(sse, "enabled", true) { return .Fail }
+    if !customer_key { return .Pass }
+    pass_if(attr_is(sse, "key_type", "CUSTOMER_MANAGED_CMK") && set_and_true(sse, "key_arn"))
+}
+
+priv fn task_roles(c: TVal) -> Verdict {
+    let .Some(execution) = member(c, "execution_role_arn") else { return .Pass }
+    let .Some(task) = member(c, "task_role_arn") else { return .Pass }
+    if execution is .Null { return .Pass }
+    pass_if(!same(execution, task))
+}
+
+/// The dotted version parts of the first value of `engine_version`.
+priv fn version_parts(c: TVal) -> Vec<str> {
+    let out: Vec<str> = []
+    if get0(c, "engine_version") is .Some(v) {
+        if text_value(v) is .Some(s) {
+            for part in s.split(".") { out.push(part.clone()) }
+        }
+    }
+    out
+}
+
+priv fn log_fdw(c: TVal) -> Verdict {
+    let plain = attr_is(c, "engine", "postgres")
+    if !plain && !attr_is(c, "engine", "aurora-postgresql") { return .Skip }
+    let parts = version_parts(c)
+    if plain {
+        if parts.len() < 2 || parts.len() > 3 { return .Skip }
+    } else if parts.len() != 2 {
+        return .Skip
+    }
+    let .Some(major) = parse_int(parts[0]) else { return .Skip }
+    let .Some(minor) = parse_int(parts[1]) else { return .Skip }
+    if !plain {
+        return pass_if(major >= 12 || (major == 11 && minor > 8) || (major == 10 && minor > 13))
+    }
+    if major >= 14 || (major == 13 && minor > 2) || (major == 12 && minor > 6)
+        || (major == 11 && minor > 11) || (major == 10 && minor > 16) {
+        return .Pass
+    }
+    if major == 9 && minor == 6 {
+        if parts.len() < 3 { return .Skip }
+        let .Some(fix) = parse_int(parts[2]) else { return .Skip }
+        if fix > 21 { return .Pass }
+    }
+    .Fail
+}
+
+/// Data Lifecycle Manager: the first action of a policy decides.
+priv fn dlm_events(c: TVal, with_key: bool) -> Verdict {
+    let .Some(policy) = get0(c, "policy_details") else { return .Skip }
+    if !is_block(policy, "action") { return .Skip }
+    for action in each(policy, "action") {
+        if !(action is .Obj(_)) || !has_members(action) { return .Skip }
+        if !is_block(action, "cross_region_copy") { return .Skip }
+        let .Some(cross) = get0(action, "cross_region_copy") else { return .Skip }
+        if first_object(cross, "encryption_configuration") is .Some(config) {
+            if attr_bool(config, "encryption", true) && (!with_key || has(config, "cmk_arn")) { return .Pass }
+        }
+        return .Fail
+    }
+    .Skip
+}
+
+priv fn dlm_schedules(c: TVal, with_key: bool) -> Verdict {
+    let .Some(policy) = get0(c, "policy_details") else { return .Skip }
+    if !is_block(policy, "schedule") { return .Skip }
+    for schedule in each(policy, "schedule") {
+        if !is_block(schedule, "cross_region_copy_rule") { continue }
+        for rule in each(schedule, "cross_region_copy_rule") {
+            if !(rule is .Obj(_)) { continue }
+            if !attr_bool(rule, "encrypted", true) || (with_key && !has(rule, "cmk_arn")) { return .Fail }
+        }
+        return .Pass
+    }
+    .Skip
+}
+
+priv fn approval_rule(c: TVal) -> Verdict {
+    let .Some(content) = get0(c, "content") else { return .Fail }
+    if !(content is .Obj(_)) { return .Skip }
+    let .Some(statements) = member(content, "Statements") else { return .Fail }
+    let .List(xs) = statements else { return .Fail }
+    if xs.len() == 0 { return .Fail }
+    if member(xs[0], "NumberOfApprovalsNeeded") is .Some(n) {
+        if n is .Num(x) && x >= 2.0 { return .Pass }
+    }
+    .Fail
+}
+
+priv fn strict_transport(c: TVal) -> Verdict {
+    let .Some(headers) = get0(c, "security_headers_config") else { return .Fail }
+    let .Some(sts) = get0(headers, "strict_transport_security") else { return .Fail }
+    let .Some(age) = get0(sts, "access_control_max_age_sec") else { return .Fail }
+    let long = match age {
+        .Num(n) => n >= 31536000.0,
+        .Str(s) => (parse_int(s) ?? 0) >= 31536000,
+        _ => false,
+    }
+    pass_if(long && set_and_true(sts, "include_subdomains") && set_and_true(sts, "preload")
+        && set_and_true(sts, "override"))
+}
+
+priv fn health_check(c: TVal) -> Verdict {
+    if !attr_in(c, "protocol", ["HTTP", "HTTPS"]) { return .Skip }
+    if first_object(c, "health_check") is .Some(check) {
+        if has(check, "path") { return .Pass }
+    }
+    .Fail
+}
+
+priv fn keyspace_key(c: TVal) -> Verdict {
+    let .Some(spec) = get0(c, "encryption_specification") else { return .Fail }
+    pass_if(has(spec, "kms_key_identifier") && attr_is(spec, "type", "CUSTOMER_MANAGED_KMS_KEY"))
+}
+
+priv fn dms_key(c: TVal) -> Verdict {
+    if attr_is(c, "engine_name", "s3") {
+        let .Some(settings) = get0(c, "s3_settings") else { return .Fail }
+        return pass_if(has(settings, "server_side_encryption_kms_key_id"))
+    }
+    pass_if(set_and_true(c, "kms_key_arn"))
+}
+
+priv fn origin_failover(c: TVal) -> Verdict {
+    let groups = each(c, "origin_group")
+    if groups.len() == 0 { return .Fail }
+    for group in groups {
+        if !(group is .Obj(_)) || !has(group, "failover_criteria") { return .Fail }
+        if each(group, "member").len() < 2 { return .Fail }
+    }
+    .Pass
+}
+
+/// An Elastic Beanstalk `setting` block switched on.
+priv fn beanstalk(c: TVal, space: str, option: str) -> Verdict {
+    for setting in each(c, "setting") {
+        if !attr_is(setting, "namespace", space) || !attr_is(setting, "name", option) { continue }
+        let .Some(value) = member(setting, "value") else { continue }
+        let on = match value {
+            .Str(s) => s == "True",
+            .Bool(b) => b,
+            _ => false,
+        }
+        if on { return .Pass }
+    }
+    .Fail
+}
+
+priv fn build_logs(c: TVal) -> Verdict {
+    let .Some(logs) = first_object(c, "logs_config") else { return .Fail }
+    pass_if(has(logs, "cloudwatch_logs") || has(logs, "s3_logs"))
+}
+
+priv fn scaling_template(c: TVal) -> Verdict {
+    if has(c, "launch_template") { return .Pass }
+    if get0(c, "mixed_instances_policy") is .Some(mixed) {
+        if has(mixed, "launch_template") { return .Pass }
+    }
+    .Fail
+}
+
+priv fn audit_logging(c: TVal) -> Verdict {
+    for option in each(c, "log_publishing_options") {
+        if !(option is .Obj(_)) || !attr_is(option, "log_type", "AUDIT_LOGS") { continue }
+        if set_and_true(option, "enabled") { return .Pass }
+    }
+    .Fail
+}
+
+priv fn dedicated_masters(c: TVal) -> Verdict {
+    let .Some(config) = get0(c, "cluster_config") else { return .Fail }
+    let .Some(count) = get0(config, "dedicated_master_count") else { return .Fail }
+    let many = if count is .Num(n) { n >= 3.0 } else { false }
+    pass_if(many && set_and_true(config, "zone_awareness_enabled"))
+}
+
+priv fn fargate_version(c: TVal) -> Verdict {
+    if !attr_is(c, "launch_type", "FARGATE") { return .Skip }
+    pass_if(!has(c, "platform_version") || attr_is(c, "platform_version", "LATEST"))
+}
+
+priv fn transfer_protocols(c: TVal) -> Verdict {
+    let .Some(protocols) = get0(c, "protocols") else { return .Pass }
+    pass_if(!py_in(protocols, "FTP"))
+}
+
+priv fn service_permission(c: TVal) -> Verdict {
+    let .Some(principal) = get0(c, "principal") else { return .Skip }
+    let .Some(s) = text_value(principal) else { return .Skip }
+    let parts: Vec<str> = []
+    for part in s.split(".") { parts.push(part.clone()) }
+    if parts.len() < 3 || parts[1] != "amazonaws" || parts[2] != "com" { return .Skip }
+    pass_if(has(c, "source_arn") || has(c, "source_account"))
+}
+
+priv fn classic_listeners(c: TVal) -> Verdict {
+    for listener in each(c, "listener") {
+        let .Some(v) = get0(listener, "instance_protocol") else { continue }
+        let .Some(s) = text_value(v) else { return .Skip }
+        let protocol = lower(s)
+        if protocol == "http" || protocol == "tcp" { return .Fail }
+        if (protocol == "https" || protocol == "ssl") && !has(listener, "ssl_certificate_id") { return .Fail }
+    }
+    .Pass
+}
+
+priv fn codeguru_key(c: TVal) -> Verdict {
+    let .Some(details) = get0(c, "kms_key_details") else { return .Fail }
+    pass_if(attr_is(details, "encryption_option", "CUSTOMER_MANAGED_CMK"))
+}
+
+priv fn aurora_patch(c: TVal) -> Verdict {
+    let aurora = if member(c, "engine") is .Some(v) { equals(v, "aurora-postgresql") } else { false }
+    if !aurora { return .Pass }
+    pass_if(!attr_in(c, "engine_version", ["10.11", "10.12", "10.13", "11.6", "11.7", "11.8"]))
+}
+
+priv fn common_username(c: TVal) -> Verdict {
+    if !attr_in(c, "master_username", ["awsuser", "administrator", "admin"]) { return .Pass }
+    let .Some(public) = get0(c, "publicly_accessible") else { return .Fail }
+    pass_if(lower(text_of(public)) != "true")
+}
+
+priv fn access_point(c: TVal) -> Verdict {
+    let .Some(config) = get0(c, "public_access_block_configuration") else { return .Pass }
+    if !has(config, "ignore_public_acls") { return .Pass }
+    if !has(config, "block_public_acls") { return .Skip }
+    pass_if(!(attr_bool(config, "block_public_acls", false) && attr_bool(config, "block_public_policy", false)
+        && attr_bool(config, "restrict_public_buckets", false)))
+}
+
+pub fn run_blocks(id: str, c: TVal) -> Option<Verdict> {
+    let out: Verdict = match id {
+        "CKV_AWS_2" => listener_protocol(c),
+        "CKV_AWS_6" => node_to_node(c),
+        "CKV_AWS_34" => viewer_policy(c),
+        "CKV_AWS_38" => public_access_cidrs(c),
+        "CKV_AWS_59" => method_authorization(c),
+        "CKV_AWS_65" => container_insights(c),
+        "CKV_AWS_78" => build_artifact(c),
+        "CKV_AWS_80" => broker_logging(c),
+        "CKV_AWS_81" => broker_encryption(c),
+        "CKV_AWS_84" => {
+            if !has(c, "log_publishing_options") {
+                .Fail
+            } else {
+                let option = get0(c, "log_publishing_options") ?? TVal.Null
+                pass_if(!(set_and_true(option, "cloudwatch_log_group_arn") && attr_bool(option, "enabled", false)))
+            }
+        },
+        "CKV_AWS_85" => docdb_logs(c),
+        "CKV_AWS_90" => docdb_tls(c),
+        "CKV_AWS_92" => classic_access_logs(c),
+        "CKV_AWS_94" => catalog_encryption(c),
+        "CKV_AWS_97" => efs_in_transit(c),
+        "CKV_AWS_99" => glue_security(c),
+        "CKV_AWS_100" => node_remote_access(c),
+        "CKV_AWS_101" => neptune_logs(c),
+        "CKV_AWS_104" => docdb_audit(c),
+        "CKV_AWS_105" => redshift_ssl(c),
+        "CKV_AWS_114" => {
+            match get0(c, "kerberos_attributes") {
+                .None => .Skip,
+                .Some(k) => pass_if(has(k, "realm")),
+            }
+        },
+        "CKV_AWS_121" => aggregator(c),
+        "CKV_AWS_127" => listeners_have_certificates(c),
+        "CKV_AWS_140" => global_cluster(c),
+        "CKV_AWS_143" => object_lock(c),
+        "CKV_AWS_147" => build_key(c),
+        "CKV_AWS_149" => secret_key(c),
+        "CKV_AWS_200" => image_recipe(c),
+        "CKV_AWS_204" => ami_volumes(c),
+        "CKV_AWS_208" => mq_version(c),
+        "CKV_AWS_213" => elb_policy(c),
+        "CKV_AWS_224" => ecs_logging(c),
+        "CKV_AWS_240" => firehose(c, false),
+        "CKV_AWS_241" => firehose(c, true),
+        "CKV_AWS_249" => task_roles(c),
+        "CKV_AWS_250" => log_fdw(c),
+        "CKV_AWS_253" => dlm_events(c, false),
+        "CKV_AWS_254" => dlm_events(c, true),
+        "CKV_AWS_255" => dlm_schedules(c, false),
+        "CKV_AWS_256" => dlm_schedules(c, true),
+        "CKV_AWS_257" => approval_rule(c),
+        "CKV_AWS_259" => strict_transport(c),
+        "CKV_AWS_261" => health_check(c),
+        "CKV_AWS_265" => keyspace_key(c),
+        "CKV_AWS_296" => dms_key(c),
+        "CKV_AWS_310" => origin_failover(c),
+        "CKV_AWS_312" => beanstalk(c, "aws:elasticbeanstalk:healthreporting:system", "HealthStreamingEnabled"),
+        "CKV_AWS_314" => build_logs(c),
+        "CKV_AWS_315" => scaling_template(c),
+        "CKV_AWS_317" => audit_logging(c),
+        "CKV_AWS_318" => dedicated_masters(c),
+        "CKV_AWS_332" => fargate_version(c),
+        "CKV_AWS_340" => beanstalk(c, "aws:elasticbeanstalk:managedactions", "ManagedActionsEnabled"),
+        "CKV_AWS_357" => transfer_protocols(c),
+        "CKV_AWS_364" => service_permission(c),
+        "CKV_AWS_376" => classic_listeners(c),
+        "CKV_AWS_381" => codeguru_key(c),
+        "CKV_AWS_388" => aurora_patch(c),
+        "CKV_AWS_391" => common_username(c),
+        "CKV_AWS_392" => access_point(c),
+        _ => return .None,
+    }
+    .Some(out)
+}
+
+/// ASCII lower case.
+priv fn lower(s: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        out.push(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    try { std.text.from_utf8(out)? } catch { _ => s.clone() }
+}

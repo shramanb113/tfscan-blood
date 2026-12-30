@@ -32,6 +32,66 @@ pub fn port_types(id: str) -> Vec<str> {
         "CKV_AWS_354" => ["aws_db_instance", "aws_rds_cluster_instance"],
         "CKV_AWS_360" => ["aws_docdb_cluster"],
         "CKV_AWS_361" => ["aws_neptune_cluster"],
+        "CKV_AWS_2" => ["aws_lb_listener", "aws_alb_listener"],
+        "CKV_AWS_6" => ["aws_elasticsearch_domain", "aws_opensearch_domain"],
+        "CKV_AWS_34" => ["aws_cloudfront_distribution"],
+        "CKV_AWS_38" => ["aws_eks_cluster"],
+        "CKV_AWS_59" => ["aws_api_gateway_method"],
+        "CKV_AWS_65" => ["aws_ecs_cluster"],
+        "CKV_AWS_78" => ["aws_codebuild_project"],
+        "CKV_AWS_80" => ["aws_msk_cluster"],
+        "CKV_AWS_81" => ["aws_msk_cluster"],
+        "CKV_AWS_84" => ["aws_elasticsearch_domain", "aws_opensearch_domain"],
+        "CKV_AWS_85" => ["aws_docdb_cluster"],
+        "CKV_AWS_90" => ["aws_docdb_cluster_parameter_group"],
+        "CKV_AWS_92" => ["aws_elb"],
+        "CKV_AWS_94" => ["aws_glue_data_catalog_encryption_settings"],
+        "CKV_AWS_97" => ["aws_ecs_task_definition"],
+        "CKV_AWS_99" => ["aws_glue_security_configuration"],
+        "CKV_AWS_100" => ["aws_eks_node_group"],
+        "CKV_AWS_101" => ["aws_neptune_cluster"],
+        "CKV_AWS_104" => ["aws_docdb_cluster_parameter_group"],
+        "CKV_AWS_105" => ["aws_redshift_parameter_group"],
+        "CKV_AWS_114" => ["aws_emr_cluster"],
+        "CKV_AWS_121" => ["aws_config_configuration_aggregator"],
+        "CKV_AWS_127" => ["aws_elb"],
+        "CKV_AWS_140" => ["aws_rds_global_cluster"],
+        "CKV_AWS_143" => ["aws_s3_bucket"],
+        "CKV_AWS_147" => ["aws_codebuild_project"],
+        "CKV_AWS_149" => ["aws_secretsmanager_secret"],
+        "CKV_AWS_200" => ["aws_imagebuilder_image_recipe"],
+        "CKV_AWS_204" => ["aws_ami"],
+        "CKV_AWS_208" => ["aws_mq_broker", "aws_mq_configuration"],
+        "CKV_AWS_213" => ["aws_load_balancer_policy"],
+        "CKV_AWS_224" => ["aws_ecs_cluster"],
+        "CKV_AWS_240" => ["aws_kinesis_firehose_delivery_stream"],
+        "CKV_AWS_241" => ["aws_kinesis_firehose_delivery_stream"],
+        "CKV_AWS_249" => ["aws_ecs_task_definition"],
+        "CKV_AWS_250" => ["aws_db_instance", "aws_rds_cluster"],
+        "CKV_AWS_253" => ["aws_dlm_lifecycle_policy"],
+        "CKV_AWS_254" => ["aws_dlm_lifecycle_policy"],
+        "CKV_AWS_255" => ["aws_dlm_lifecycle_policy"],
+        "CKV_AWS_256" => ["aws_dlm_lifecycle_policy"],
+        "CKV_AWS_257" => ["aws_codecommit_approval_rule_template"],
+        "CKV_AWS_259" => ["aws_cloudfront_response_headers_policy"],
+        "CKV_AWS_261" => ["aws_lb_target_group", "aws_alb_target_group"],
+        "CKV_AWS_265" => ["aws_keyspaces_table"],
+        "CKV_AWS_296" => ["aws_dms_endpoint"],
+        "CKV_AWS_310" => ["aws_cloudfront_distribution"],
+        "CKV_AWS_312" => ["aws_elastic_beanstalk_environment"],
+        "CKV_AWS_314" => ["aws_codebuild_project"],
+        "CKV_AWS_315" => ["aws_autoscaling_group"],
+        "CKV_AWS_317" => ["aws_elasticsearch_domain", "aws_opensearch_domain"],
+        "CKV_AWS_318" => ["aws_elasticsearch_domain", "aws_opensearch_domain"],
+        "CKV_AWS_332" => ["aws_ecs_service"],
+        "CKV_AWS_340" => ["aws_elastic_beanstalk_environment"],
+        "CKV_AWS_357" => ["aws_transfer_server"],
+        "CKV_AWS_364" => ["aws_lambda_permission"],
+        "CKV_AWS_376" => ["aws_elb"],
+        "CKV_AWS_381" => ["aws_codegurureviewer_repository_association"],
+        "CKV_AWS_388" => ["aws_db_instance"],
+        "CKV_AWS_391" => ["aws_redshift_cluster"],
+        "CKV_AWS_392" => ["aws_s3_access_point"],
         _ => [],
     }
 }
@@ -39,8 +99,11 @@ pub fn port_types(id: str) -> Vec<str> {
 pub fn port_ids() -> Vec<str> {
     let out: Vec<str> = []
     for n in [
-        7u64, 9, 10, 13, 28, 40, 50, 91, 115, 131, 134, 148, 152, 153, 161, 165, 174, 196, 197, 198,
-        205, 273, 303, 308, 322, 328, 329, 331, 337, 354, 360, 361,
+        2u64, 6, 7, 9, 10, 13, 28, 34, 38, 40, 50, 59, 65, 78, 80, 81, 84, 85, 90, 91, 92, 94, 97,
+        99, 100, 101, 104, 105, 114, 115, 121, 127, 131, 134, 140, 143, 147, 148, 149, 152, 153,
+        161, 165, 174, 196, 197, 198, 200, 204, 205, 208, 213, 224, 240, 241, 249, 250, 253, 254,
+        255, 256, 257, 259, 261, 265, 273, 296, 303, 308, 310, 312, 314, 315, 317, 318, 322, 328,
+        329, 331, 332, 337, 340, 354, 357, 360, 361, 364, 376, 381, 388, 391, 392,
     ] {
         out.push("CKV_AWS_${n}")
     }
@@ -48,10 +111,9 @@ pub fn port_ids() -> Vec<str> {
 }
 
 pub fn run_port(id: str, t: str, c: TVal) -> Verdict {
-    match run_values(id, t, c) {
-        .Some(v) => v,
-        .None => .Skip,
-    }
+    if run_values(id, t, c) is .Some(v) { return v }
+    if run_blocks(id, c) is .Some(v) { return v }
+    .Skip
 }
 
 /// `conf[name][0]`: an attribute's value, or the first block of that name.
@@ -147,3 +209,61 @@ pub fn as_number(v: TVal) -> Option<f64> {
 }
 
 pub fn pass_if(ok: bool) -> Verdict { if ok { .Pass } else { .Fail } }
+
+/// An object's members without the bookkeeping the loader adds: what Python would see.
+pub fn has_members(v: TVal) -> bool {
+    if v is .Obj(m) { return m.len() > 0 }
+    truthy(v)
+}
+
+/// The first block `name` when it is an object: `conf.get(name)[0]` followed by `isinstance(dict)`.
+pub fn first_object(c: TVal, name: str) -> Option<TVal> {
+    let .Some(v) = get0(c, name) else { return .None }
+    if v is .Obj(_) { return .Some(v.clone()) }
+    .None
+}
+
+/// Python `==` between two rendered values.
+pub fn same(a: TVal, b: TVal) -> bool {
+    if as_python_number(a) is .Some(x) {
+        if as_python_number(b) is .Some(y) { return x == y }
+        return false
+    }
+    match a {
+        .Null => b is .Null,
+        .Str(s) => equals(b, s),
+        .Unknown(s) => equals(b, s),
+        .List(xs) => {
+            if b is .List(ys) {
+                if xs.len() != ys.len() { return false }
+                for i in 0u64..xs.len() {
+                    if !same(xs[i], ys[i]) { return false }
+                }
+                return true
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn as_python_number(v: TVal) -> Option<f64> {
+    match v {
+        .Num(n) => .Some(n),
+        .Bool(b) => .Some(if b { 1.0 } else { 0.0 }),
+        _ => .None,
+    }
+}
+
+/// `conf.get(name) == [True]` / `== [False]` (Python: 1 is True, 0 is False).
+pub fn attr_bool(c: TVal, name: str, want: bool) -> bool {
+    let .Some(v) = member(c, name) else { return false }
+    if is_block(c, name) { return false }
+    // Rendering turns the strings "true" and "false" into booleans.
+    if want { is_true(v) || equals(v, "true") } else { is_false(v) || equals(v, "false") }
+}
+
+/// Python's `int(text)`.
+pub fn parse_int(s: str) -> Option<i64> {
+    try { .Some(std.num.parse_i64(s)?) } catch { _ => .None }
+}
