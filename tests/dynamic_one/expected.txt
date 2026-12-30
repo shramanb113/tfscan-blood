@@ -1,0 +1,4 @@
+CKV_AWS_50 FAILED main.tf aws_lambda_function.literal
+CKV_AWS_50 PASSED main.tf aws_lambda_function.reads
+CKV_AWS_50 PASSED main.tf aws_lambda_function.single
+CKV_AWS_50 PASSED main.tf aws_lambda_function.word

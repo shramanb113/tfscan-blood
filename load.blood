@@ -244,7 +244,7 @@ priv fn render_level(body: hcl.Body, ctx: Ctx, fns: Map<str, hcl.Func>, dynamics
                 let kind = if b.block_type == "dynamic" { label(b, 0) } else { b.block_type.clone() }
                 block_names.insert(kind, TVal.Null)
                 if b.block_type == "dynamic" {
-                    if merge { render_dynamic(mut out, b, ctx, fns, dynamics) }
+                    if merge { render_dynamic(mut out, b, ctx, fns, dynamics, several_dynamics(body)) }
                 } else {
                     let inner = render_level(b.body, ctx, fns, false, merge)
                     let wrapped = if b.labels.len() > 0 {
@@ -263,12 +263,65 @@ priv fn render_level(body: hcl.Body, ctx: Ctx, fns: Map<str, hcl.Func>, dynamics
     TVal.Obj(out)
 }
 
+/// In a resource with several `dynamic` blocks, a `for_each` of exactly one scalar whose content
+/// never reads `<name>.value` has that scalar assigned to every attribute of the content, so
+/// `[true]` turns them all into `true`. One that does read it gets the scalar there.
+priv fn fill_dynamic(inner: TVal, body: hcl.Body, name: str, each: TVal) -> TVal {
+    let .List(xs) = each else { return inner.clone() }
+    if xs.len() != 1 { return inner.clone() }
+    let value: TVal = xs[0].clone()
+    if value is .Obj(_) || value is .Unknown(_) { return inner.clone() }
+    let read = reads_value(body, name)
+    let .Obj(members) = inner else { return inner.clone() }
+    let out: Map<str, TVal> = Map.new<str, TVal>()
+    let keys = members.keys_view()
+    let vals = members.values_view()
+    for i in 0u64..keys.len() {
+        let key: str = keys[i].clone()
+        let takes = match attr_expr(body, key) {
+            .Some(e) => !read || hcl.format_expr(e) == "${name}.value",
+            .None => false,
+        }
+        if takes {
+            out.insert(key, value.clone())
+        } else {
+            out.insert(key, vals[i].clone())
+        }
+    }
+    TVal.Obj(out)
+}
+
+/// checkov takes a resource with one `dynamic` block down another path, which assigns nothing.
+priv fn several_dynamics(body: hcl.Body) -> bool {
+    let n: u64 = 0
+    for item in body.items {
+        if item is .Block(b) {
+            if b.block_type == "dynamic" { n += 1 }
+        }
+    }
+    n > 1
+}
+
+priv fn reads_value(body: hcl.Body, name: str) -> bool {
+    for item in body.items {
+        match item {
+            .Attribute(a) => {
+                if hcl.format_expr(a.expr).contains("${name}.value") { return true }
+            },
+            .Block(b) => {
+                if reads_value(b.body, name) { return true }
+            },
+        }
+    }
+    false
+}
+
 /// Ported from checkov 3.4.20 (Apache-2.0, see NOTICE):
 ///   terraform/graph_builder/variable_rendering/renderer.py (`_process_dynamic_blocks`),
 ///   terraform/parser_functions.py (`process_dynamic_values`).
 /// The iterator is substituted only for a non-empty list of objects; otherwise the content
 /// block is still present, with its iterator references unresolved.
-priv fn render_dynamic(mut out: Map<str, TVal>, b: hcl.Block, ctx: Ctx, fns: Map<str, hcl.Func>, rendered: bool) {
+priv fn render_dynamic(mut out: Map<str, TVal>, b: hcl.Block, ctx: Ctx, fns: Map<str, hcl.Func>, rendered: bool, several: bool) {
     let name = label(b, 0)
     let iterator: str = match attr_expr(b.body, "iterator") {
         .Some(x) => if x is .Var { name: n, .. } { n.clone() } else { name.clone() },
@@ -291,7 +344,9 @@ priv fn render_dynamic(mut out: Map<str, TVal>, b: hcl.Block, ctx: Ctx, fns: Map
         if item is .Block(content) {
             if content.block_type != "content" { continue }
             if objects.len() == 0 {
-                push_block(mut out, name, render_level(content.body, ctx, fns, rendered, true))
+                let inner = render_level(content.body, ctx, fns, rendered, true)
+                let filled = if rendered && several { fill_dynamic(inner, content.body, name, each) } else { inner }
+                push_block(mut out, name, filled)
                 continue
             }
             for x in objects {
