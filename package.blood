@@ -1,6 +1,8 @@
 /// `tfscan`: checkov-compatible Terraform checks in Blood.
 Package {
     name: "tfscan"
+    version: "0.2.0"
+    toolchain: "0.0.26"
     src: "."
     entry: "tfscan.main"
     caps: [.Fs, .Env, .Stdio, .Clock]
