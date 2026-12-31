@@ -1,0 +1,118 @@
+namespace tfscan
+
+/// The result lines a scan of one `main.tf` prints for `check`.
+priv fn lines_for(check: str, source: str) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    std.sys.Fs.create_dir("tf")?
+    std.sys.Fs.write_atomic("tf/main.tf", source)?
+    let a = Args {
+        dir: "tf", files: [], checks: [check.clone()], skip_checks: [], skip_paths: [],
+        soft_fail: false, plain: true, parse_only: false, list: false, watch: false,
+    }
+    scan(a, a.checks.clone())?.lines.clone()
+}
+
+priv fn only_line(check: str, source: str) -> str {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        try {
+            let lines = lines_for(check, source)?
+            assert lines.len() == 1
+            lines[0].clone()
+        } catch {
+            _ => "io error",
+        }
+    }
+}
+
+test "an SQS queue without encryption fails CKV_AWS_27" {
+    let line = only_line("CKV_AWS_27", """
+resource "aws_sqs_queue" "q" {
+  name = "q"
+}
+""")
+    assert line.starts_with("CKV_AWS_27 FAILED ") && line.ends_with(" aws_sqs_queue.q")
+}
+
+test "an encrypted SQS queue passes CKV_AWS_27" {
+    let line = only_line("CKV_AWS_27", """
+resource "aws_sqs_queue" "q" {
+  name                    = "q"
+  sqs_managed_sse_enabled = true
+}
+""")
+    assert line.starts_with("CKV_AWS_27 PASSED ") && line.ends_with(" aws_sqs_queue.q")
+}
+
+test "a checkov:skip comment inside a block skips that check" {
+    let line = only_line("CKV_AWS_27", """
+resource "aws_sqs_queue" "q" {
+  #checkov:skip=CKV_AWS_27:public data
+  name = "q"
+}
+""")
+    assert line.starts_with("CKV_AWS_27 SKIPPED ") && line.ends_with(" aws_sqs_queue.q")
+}
+
+test "a skip comment keeps its reason and covers only the block around it" {
+    let comments = collect_skips("a {\n  #checkov:skip=CKV_AWS_27,CKV_AWS_18:public data\n}\n")
+    let inside: Vec<SkipComment> = []
+    skips_within(comments, 1, 3, mut inside)
+    assert inside.len() == 2
+    assert (suppression(inside, "CKV_AWS_18") ?? "") == "public data"
+    assert suppression(inside, "CKV_AWS_21") is .None
+    let outside: Vec<SkipComment> = []
+    skips_within(comments, 4, 6, mut outside)
+    assert outside.len() == 0
+}
+
+test "options are read from the command line" {
+    provide { std.sys.Env.Test } {
+        for word in ["-d", "infra", "--check", "CKV_AWS_27,CKV_AWS_18", "--soft-fail", "-o", "lines"] {
+            std.sys.Env.Test.push_arg(word)
+        }
+        let .Some(a) = parse_args() else {
+            assert false
+            return
+        }
+        assert a.dir == "infra"
+        assert a.checks.len() == 2
+        assert a.checks[1] == "CKV_AWS_18"
+        assert a.soft_fail
+        assert a.plain
+    }
+}
+
+priv fn parses(words: Vec<str>) -> bool {
+    provide { std.sys.Env.Test } {
+        for word in words { std.sys.Env.Test.push_arg(word) }
+        parse_args() is .Some(_)
+    }
+}
+
+test "bad command lines are refused" {
+    assert parses(["-f", "a.tf", "b.tf"])
+    assert !parses([])
+    assert !parses(["-d", "infra", "-f", "a.tf"])
+    assert !parses(["-d", "infra", "--no-such-option"])
+    assert !parses(["-d", "infra", "-o", "xml"])
+    assert !parses(["-f", "a.tf", "--watch"])
+}
+
+test "--skip-check leaves checks out and --check refuses unknown ids" {
+    let a = Args {
+        dir: ".", files: [], checks: [], skip_checks: ["CKV_AWS_2*"], skip_paths: [],
+        soft_fail: false, plain: false, parse_only: false, list: false, watch: false,
+    }
+    provide { std.sys.Stdio.Null } {
+        let .Some(kept) = selection(a) else {
+            assert false
+            return
+        }
+        assert !kept.contains("CKV_AWS_27")
+        assert kept.contains("CKV_AWS_16")
+        a.checks = ["CKV_NOPE_1"]
+        assert selection(a) is .None
+    }
+}
